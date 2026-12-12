@@ -10,6 +10,7 @@ const { DownloadStore } = require("./store.cjs");
 const qualities = ["video-720p", "video-1080p"];
 const seriesCheckInterval = 5 * 60 * 1000;
 const active = ["queued", "preparing", "downloading"];
+const assetPending = ["queued", "preparing", "running"];
 const idPattern = /^[a-f0-9-]{36}$/i;
 const sessionCookie =
   /^(?:__Host-zenstream-session|zenstream-session(?:-[a-z0-9-]+)?)$/i;
@@ -227,6 +228,7 @@ class DesktopDownloads {
       const scope = JSON.stringify([info.serverInstanceId, user.id]);
       if (this.profile?.scope !== scope) {
         this.running?.controller.abort();
+        this.preparing?.controller.abort();
         this.resetSeriesChecks();
       } else if (reconnecting) {
         this.nextSeriesCheck = 0;
@@ -484,7 +486,8 @@ class DesktopDownloads {
     if (!entry) return;
     if (action === "pause" && active.includes(entry.status)) {
       this.store.write(scope, { ...entry, status: "paused" });
-      if (this.running?.id === id) this.running.controller.abort();
+      const job = [this.running, this.preparing].find((job) => job?.id === id);
+      job?.controller.abort();
     } else if (
       action === "retry" &&
       ["paused", "failed"].includes(entry.status)
@@ -493,15 +496,17 @@ class DesktopDownloads {
         ...entry,
         status: "queued",
         error: null,
-        assetId: null,
+        assetId: entry.status === "paused" ? entry.assetId : null,
+        preparationStage: null,
         selectionId: entry.status === "paused" ? entry.selectionId : null,
         retry: entry.status === "failed",
       });
     } else if (action === "remove") {
       this.store.delete(scope, id);
-      if (this.running?.id === id) {
-        this.running.controller.abort();
-        await this.running.promise;
+      const job = [this.running, this.preparing].find((job) => job?.id === id);
+      if (job) {
+        job.controller.abort();
+        await job.promise;
       }
       await rm(this.store.folder(id), { recursive: true, force: true });
       if (!this.offline && entry.selectionId) {
@@ -532,10 +537,7 @@ class DesktopDownloads {
     this.store.set(this.modeKey, this.offline);
     if (this.offline) {
       this.onOffline();
-      this.probeController?.abort();
-      this.running?.controller.abort();
-      this.syncController?.abort();
-      this.resetSeriesChecks();
+      this.stopActive();
     }
     this.emit();
     if (!this.offline) await this.probe();
@@ -569,38 +571,52 @@ class DesktopDownloads {
 
   stopActive() {
     this.running?.controller.abort();
+    this.preparing?.controller.abort();
     this.probeController?.abort();
     this.syncController?.abort();
     this.resetSeriesChecks();
   }
 
   pump() {
-    if (
-      this.stopped ||
-      this.running ||
-      this.offline ||
-      !this.authenticated ||
-      !this.profile
-    )
+    if (this.stopped || this.offline || !this.authenticated || !this.profile)
       return;
+
     const scope = this.profile.scope;
     const entry = this.store
       .list(scope)
       .reverse()
-      .find((row) => active.includes(row.status));
-    if (!entry) return;
+      .find(
+        (row) => row.id !== this.running?.id && active.includes(row.status),
+      );
+    if (!entry || this.preparing) return;
+
+    // Keep one transfer and at most one additional server preparation in progress.
+    const prepareOnly = Boolean(this.running);
+    if (
+      prepareOnly &&
+      (!this.running.ready ||
+        this.running.scope !== scope ||
+        entry.type === "MusicAlbum" ||
+        entry.preparationStage === "ready")
+    )
+      return;
+
+    const slot = prepareOnly ? "preparing" : "running";
     const controller = new AbortController();
-    const promise = this.download(scope, entry, controller.signal).finally(
-      () => {
-        this.running = null;
-        this.emit();
-        this.pump();
-      },
-    );
-    this.running = { id: entry.id, controller, promise };
+    const promise = this.download(
+      scope,
+      entry,
+      controller.signal,
+      prepareOnly,
+    ).finally(() => {
+      this[slot] = null;
+      this.emit();
+      this.pump();
+    });
+    this[slot] = { id: entry.id, scope, controller, promise, ready: false };
   }
 
-  async download(scope, entry, signal) {
+  async download(scope, entry, signal, prepareOnly = false) {
     const folder = this.store.folder(entry.id);
     const write = (values) => {
       signal.throwIfAborted();
@@ -609,92 +625,112 @@ class DesktopDownloads {
       this.emit();
     };
     try {
-      write({ status: "preparing", error: null });
-      await mkdir(folder, { recursive: true });
+      write({
+        status: "preparing",
+        preparationStage: entry.assetId
+          ? (entry.preparationStage ?? "server")
+          : "request",
+        error: null,
+      });
       const request = (resource, payload) =>
         this.json(
           resource,
           AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
           payload,
         );
-      let selection;
-      if (entry.selectionId) {
-        selection = await request(
-          "/api/offline/selections/" + encodeURIComponent(entry.selectionId),
-        ).catch((error) => {
-          if (error.status !== 404) throw error;
-        });
-      }
-      if (!selection) {
-        selection = await request("/api/offline/selections", {
-          itemId: entry.itemId,
-        });
-        write({ selectionId: selection.id });
-      }
-      const selectionPath =
-        "/api/offline/selections/" + encodeURIComponent(selection.id);
-      const selectionDeadline = Date.now() + 10 * 60_000;
-      while (
-        selection.state === "enumerating" &&
-        Date.now() < selectionDeadline
-      ) {
-        await delay(1200, undefined, { signal });
-        selection = await request(selectionPath);
-      }
-      if (selection.state !== "ready")
-        throw new Error("Orchestrator could not prepare this title.");
-      if (entry.type === "MusicAlbum") {
-        let page = selection;
-        while (page) {
-          for (const track of page.items ?? []) {
-            signal.throwIfAborted();
-            if (
-              !track?.id ||
-              this.store
-                .list(scope)
-                .some((candidate) => candidate.itemId === track.id)
-            )
-              continue;
-            this.store.write(scope, {
-              ...entry,
-              id: randomUUID(),
-              itemId: track.id,
-              title: text(track.name) || text(track.metadata?.title) || "Track",
-              parentId: entry.itemId,
-              parentTitle: entry.title,
-              type: "Audio",
-              status: "queued",
-              index: track.trackNumber ?? null,
-              selectionId: null,
-              pending: [],
-              resumeAt: 0,
-              received: 0,
-              total: 0,
-            });
-          }
-          page =
-            page.nextOffset == null
-              ? null
-              : await request(selectionPath + "?offset=" + page.nextOffset);
+      let asset =
+        entry.assetId && !entry.retry
+          ? await request(
+              "/api/offline/assets/" + encodeURIComponent(entry.assetId),
+            ).catch((error) => {
+              if (error.status !== 404) throw error;
+            })
+          : null;
+      if (!asset) {
+        let selection;
+        if (entry.selectionId) {
+          selection = await request(
+            "/api/offline/selections/" + encodeURIComponent(entry.selectionId),
+          ).catch((error) => {
+            if (error.status !== 404) throw error;
+          });
         }
-        this.store.delete(scope, entry.id);
-        await rm(folder, { recursive: true, force: true });
-        return;
+        if (!selection) {
+          selection = await request("/api/offline/selections", {
+            itemId: entry.itemId,
+          });
+          write({ selectionId: selection.id });
+        }
+        const selectionPath =
+          "/api/offline/selections/" + encodeURIComponent(selection.id);
+        const selectionDeadline = Date.now() + 10 * 60_000;
+        while (
+          selection.state === "enumerating" &&
+          Date.now() < selectionDeadline
+        ) {
+          await delay(1200, undefined, { signal });
+          selection = await request(selectionPath);
+        }
+        if (selection.state !== "ready")
+          throw new Error("Orchestrator could not prepare this title.");
+        if (entry.type === "MusicAlbum") {
+          let page = selection;
+          while (page) {
+            for (const track of page.items ?? []) {
+              signal.throwIfAborted();
+              if (
+                !track?.id ||
+                this.store
+                  .list(scope)
+                  .some((candidate) => candidate.itemId === track.id)
+              )
+                continue;
+              this.store.write(scope, {
+                ...entry,
+                id: randomUUID(),
+                itemId: track.id,
+                title:
+                  text(track.name) || text(track.metadata?.title) || "Track",
+                parentId: entry.itemId,
+                parentTitle: entry.title,
+                type: "Audio",
+                status: "queued",
+                index: track.trackNumber ?? null,
+                selectionId: null,
+                pending: [],
+                resumeAt: 0,
+                received: 0,
+                total: 0,
+              });
+            }
+            page =
+              page.nextOffset == null
+                ? null
+                : await request(selectionPath + "?offset=" + page.nextOffset);
+          }
+          this.store.delete(scope, entry.id);
+          await rm(folder, { recursive: true, force: true });
+          return;
+        }
+        asset = await request("/api/offline/assets", {
+          selectionId: selection.id,
+          itemId: entry.itemId,
+          profile: entry.quality,
+          includeAllTracks: entry.type !== "Audio",
+          retry: entry.retry === true,
+        });
+        write({ assetId: asset.id, retry: false });
       }
-      let asset = await request("/api/offline/assets", {
-        selectionId: selection.id,
-        itemId: entry.itemId,
-        profile: entry.quality,
-        includeAllTracks: entry.type !== "Audio",
-        retry: entry.retry === true,
-      });
-      write({ assetId: asset.id, retry: false });
       const assetPath = "/api/offline/assets/" + encodeURIComponent(asset.id);
       const assetDeadline = Date.now() + 3 * 60 * 60_000;
-      while (
-        ["queued", "preparing", "running"].includes(asset.state) &&
-        Date.now() < assetDeadline
-      ) {
+      while (assetPending.includes(asset.state)) {
+        const stage = asset.state === "queued" ? "server-queue" : "server";
+        if (entry.preparationStage !== stage)
+          write({ preparationStage: stage });
+        if (Date.now() >= assetDeadline)
+          throw new Error(
+            "Server preparation timed out. Try this download again.",
+          );
         await delay(1750, undefined, { signal });
         asset = await request(assetPath);
       }
@@ -707,6 +743,13 @@ class DesktopDownloads {
       ) {
         throw new Error("Orchestrator could not prepare a playable file.");
       }
+      if (entry.preparationStage !== "ready")
+        write({ preparationStage: "ready" });
+      if (prepareOnly) return;
+
+      this.running.ready = true;
+      this.pump();
+      await mkdir(folder, { recursive: true });
       const partial = join(folder, "partial");
       const existing = await stat(partial).catch(() => null);
       const marker = this.store.find(scope, entry.id)?.partialHash;
@@ -720,6 +763,7 @@ class DesktopDownloads {
       write({
         partialHash: asset.sha256,
         status: "downloading",
+        preparationStage: null,
         received: offset,
         total: asset.sizeBytes,
         files: { ...files, media: false },

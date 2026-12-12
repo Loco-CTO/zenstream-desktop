@@ -265,3 +265,71 @@ test("series downloads persist across restarts and only queue newly added episod
   await restored.refreshSeries();
   assert.deepEqual(queue(restored), ["episode-2", "episode-3"]);
 });
+
+test("prepares exactly one item ahead during transfer and reuses its ready asset", async (context) => {
+  const states = new Map([["caminandes-short", "queued"]]);
+  const firstTransfer = Promise.withResolvers();
+  const { server, assetRequests } = previewServer({
+    video: randomBytes(550_000),
+    artwork: Buffer.from("artwork"),
+    assetState: (id) => states.get(id) ?? "ready",
+    holdTransfer: (id) =>
+      id === "llama-drama" ? firstTransfer.promise : undefined,
+  });
+  const address = await listen(server);
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-lookahead-"));
+  const desktop = new DesktopDownloads({
+    upstream: new URL(address),
+    origin: address,
+    directory,
+    changed() {},
+    cookies: {
+      get: async () => [{ name: "zenstream-session", value: "preview-only" }],
+    },
+  });
+  context.after(async () => {
+    const requests = [desktop.running?.promise, desktop.preparing?.promise];
+    desktop.stop();
+    firstTransfer.resolve();
+    await Promise.allSettled(requests);
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    desktop.store.db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  await desktop.probe();
+  await desktop.enqueue([
+    { Id: "llama-drama", Name: "First", Type: "Episode" },
+    { Id: "caminandes-short", Name: "Second", Type: "Movie" },
+    { Id: "caminandes-music", Name: "Third", Type: "Audio" },
+  ]);
+  const entry = (id) =>
+    desktop.snapshot().entries.find(({ itemId }) => itemId === id);
+  const second = () => entry("caminandes-short");
+  const third = () => entry("caminandes-music");
+
+  await until(
+    () =>
+      second().preparationStage === "server-queue" &&
+      entry("llama-drama").received > 0,
+  );
+  assert.equal(entry("llama-drama").status, "downloading");
+  states.set("caminandes-short", "preparing");
+  await until(() => second().preparationStage === "server");
+  states.set("caminandes-short", "ready");
+  await until(() => second().preparationStage === "ready");
+  assert.equal(entry("llama-drama").status, "downloading");
+  assert.equal(third().status, "queued");
+  assert.deepEqual(assetRequests, ["llama-drama", "caminandes-short"]);
+
+  firstTransfer.resolve();
+  await until(() =>
+    desktop.snapshot().entries.every(({ status }) => status === "saved"),
+  );
+  assert.deepEqual(assetRequests, [
+    "llama-drama",
+    "caminandes-short",
+    "caminandes-music",
+  ]);
+});

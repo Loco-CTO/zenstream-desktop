@@ -5,12 +5,21 @@ const { join } = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 const { byteRange } = require("../src/downloads.cjs");
 
-function previewServer({ video, artwork, audio, duration = 90, slow = false }) {
+function previewServer({
+  video,
+  artwork,
+  audio,
+  duration = 90,
+  slow = false,
+  assetState = () => "ready",
+  holdTransfer,
+}) {
   const serverId = "desktop-preview";
   const user = { id: "preview-user", username: "Preview" };
   const library = { id: "preview-library", name: "Open films", type: "tv" };
   const selections = new Map();
   const assets = new Map();
+  const assetRequests = [];
   const transfers = [];
   const sync = [];
   const vtt =
@@ -75,7 +84,11 @@ function previewServer({ video, artwork, audio, duration = 90, slow = false }) {
     for await (const buffer of request) chunks.push(buffer);
     return JSON.parse(Buffer.concat(chunks).toString() || "{}");
   }
-  async function sendMedia(request, response, bytes, mime) {
+  function assetResponse(record) {
+    const state = assetState(record.itemId);
+    return state === "ready" ? record : { id: record.id, state };
+  }
+  async function sendMedia(request, response, bytes, mime, itemId) {
     const range = byteRange(request.headers.range ?? null, bytes.length);
     if (!range) {
       response.writeHead(416, { "Content-Range": "bytes */" + bytes.length });
@@ -105,6 +118,7 @@ function previewServer({ video, artwork, audio, duration = 90, slow = false }) {
       response.write(
         bytes.subarray(index, Math.min(end + 1, index + 48 * 1024)),
       );
+      if (index === start && holdTransfer) await holdTransfer(itemId);
       if (slow) await delay(160);
     }
     response.end();
@@ -218,7 +232,8 @@ function previewServer({ video, artwork, audio, duration = 90, slow = false }) {
           bundleUrl: "/api/offline/assets/" + id + "/bundle",
         };
         assets.set(id, { record, bytes, mime });
-        json(response, record);
+        assetRequests.push(body.itemId);
+        json(response, assetResponse(record));
         return;
       }
       const access = /^\/api\/offline\/assets\/([^/]+)(?:\/(.*))?$/.exec(path);
@@ -229,7 +244,13 @@ function previewServer({ video, artwork, audio, duration = 90, slow = false }) {
           return;
         }
         if (access[2] === "content") {
-          await sendMedia(request, response, asset.bytes, asset.mime);
+          await sendMedia(
+            request,
+            response,
+            asset.bytes,
+            asset.mime,
+            asset.record.itemId,
+          );
           return;
         }
         if (access[2] === "bundle") {
@@ -259,7 +280,7 @@ function previewServer({ video, artwork, audio, duration = 90, slow = false }) {
           response.end(vtt);
           return;
         }
-        json(response, asset.record);
+        json(response, assetResponse(asset.record));
         return;
       }
       if (/\/images\/(Primary|Backdrop)$/.test(path)) {
@@ -327,7 +348,7 @@ function previewServer({ video, artwork, audio, duration = 90, slow = false }) {
       else response.end();
     }
   });
-  return { server, transfers, sync };
+  return { server, transfers, assetRequests, sync };
 }
 
 if (require.main === module) {
