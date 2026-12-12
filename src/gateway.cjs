@@ -13,6 +13,7 @@ function serverUrl(value) {
   ) {
     throw new Error("Use an HTTP or HTTPS Orchestrator address.");
   }
+  url.pathname = url.pathname.replace(/\/+$/, "") || "/";
   return url;
 }
 
@@ -25,7 +26,15 @@ function listen(server, port = 0) {
   });
 }
 
-async function createGateway(upstream, webOrigin, offline, port) {
+const windowHeader = "x-zenstream-desktop-window";
+
+async function createGateway(
+  upstream,
+  webOrigin,
+  offline,
+  port,
+  activeWindowKey,
+) {
   let origin;
   const upstreamConnections = new Set();
   const track = (connection) => {
@@ -48,7 +57,15 @@ async function createGateway(upstream, webOrigin, offline, port) {
     const incoming = new URL(request.url, origin);
     if (incoming.origin !== origin) return null;
     const api = isApi(incoming.pathname);
-    const destination = api ? upstream : new URL(webOrigin());
+    const key = activeWindowKey?.();
+    if (
+      api &&
+      activeWindowKey &&
+      (!key || request.headers[windowHeader] !== key)
+    )
+      return null;
+    const destination = api ? upstream() : new URL(webOrigin());
+    if (!destination) return { api };
     const address = new URL(destination.origin);
     address.pathname =
       (api ? destination.pathname.replace(/\/$/, "") : "") + incoming.pathname;
@@ -57,9 +74,11 @@ async function createGateway(upstream, webOrigin, offline, port) {
   };
   const server = http.createServer((request, response) => {
     const route = target(request);
-    if (!route || (route.api && offline())) {
+    if (!route?.address || (route.api && offline())) {
       response.writeHead(route ? 503 : 403, { "Content-Type": "text/plain" });
-      response.end(route ? "ZenStream is offline." : "Forbidden");
+      response.end(
+        route ? "ZenStream is not connected to a server." : "Forbidden",
+      );
       return;
     }
     const { address, api } = route;
@@ -67,6 +86,7 @@ async function createGateway(upstream, webOrigin, offline, port) {
       ...request.headers,
       host: api ? address.host : request.headers.host,
     };
+    delete headers[windowHeader];
     if (api && headers.origin) headers.origin = address.origin;
     if (api) delete headers.referer;
     if (!api) delete headers.cookie;
@@ -91,7 +111,7 @@ async function createGateway(upstream, webOrigin, offline, port) {
   });
   server.on("upgrade", (request, socket, head) => {
     const route = target(request);
-    if (!route?.api || offline()) {
+    if (!route?.address || !route.api || offline()) {
       socket.destroy();
       return;
     }
@@ -102,6 +122,7 @@ async function createGateway(upstream, webOrigin, offline, port) {
       origin: address.origin,
       host: address.host,
     };
+    delete headers[windowHeader];
     const forwarded = transport.request(address, {
       method: request.method,
       headers,
@@ -144,4 +165,4 @@ async function createGateway(upstream, webOrigin, offline, port) {
   };
 }
 
-module.exports = { createGateway, listen, serverUrl };
+module.exports = { createGateway, listen, serverUrl, windowHeader };

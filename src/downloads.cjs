@@ -83,13 +83,14 @@ class DesktopDownloads {
     origin,
     cookies,
     directory,
+    store,
     changed,
     onOffline = () => {},
   }) {
     this.upstream = upstream;
     this.origin = origin;
     this.cookies = cookies;
-    this.store = new DownloadStore(directory);
+    this.store = store ?? new DownloadStore(directory);
     this.changed = changed;
     this.onOffline = onOffline;
     this.profileKey = "profile:" + upstream.href;
@@ -136,6 +137,7 @@ class DesktopDownloads {
   }
 
   stop() {
+    this.stopped = true;
     clearInterval(this.timer);
     this.stopActive();
   }
@@ -191,7 +193,7 @@ class DesktopDownloads {
   }
 
   async probe() {
-    if (this.offline || this.probeController) return;
+    if (this.stopped || this.offline || this.probeController) return;
     const controller = new AbortController();
     this.probeController = controller;
     const signal = AbortSignal.any([
@@ -356,7 +358,13 @@ class DesktopDownloads {
   }
 
   pump() {
-    if (this.running || this.offline || !this.authenticated || !this.profile)
+    if (
+      this.stopped ||
+      this.running ||
+      this.offline ||
+      !this.authenticated ||
+      !this.profile
+    )
       return;
     const scope = this.profile.scope;
     const entry = this.store
@@ -712,6 +720,7 @@ class DesktopDownloads {
 
   async sync() {
     if (
+      this.stopped ||
       this.syncController ||
       this.offline ||
       !this.authenticated ||

@@ -114,6 +114,15 @@ function previewServer({ video, artwork, audio, duration = 90, slow = false }) {
     try {
       const url = new URL(request.url, "http://localhost");
       const path = url.pathname;
+      if (path === "/api/config") {
+        json(response, {
+          apiVersion: 2,
+          catalog: true,
+          playback: true,
+          version: "1.12.0",
+        });
+        return;
+      }
       if (path === "/api/auth/browser-login") {
         await read(request);
         json(response, { user }, 200, {

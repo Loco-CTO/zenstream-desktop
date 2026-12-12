@@ -1,6 +1,8 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("zenstreamDesktop", {
+  serverAddress: () => ipcRenderer.invoke("server:address"),
+  connectServer: (address) => ipcRenderer.invoke("server:connect", address),
   snapshot: () => ipcRenderer.invoke("downloads:snapshot"),
   enqueue: (item) => ipcRenderer.invoke("downloads:enqueue", item),
   action: (id, action) => ipcRenderer.invoke("downloads:action", id, action),

@@ -1,12 +1,24 @@
 const { app, BrowserWindow, dialog, ipcMain, protocol } = require("electron");
 const { spawn } = require("node:child_process");
+const { createHash, randomUUID } = require("node:crypto");
 const http = require("node:http");
 const { existsSync } = require("node:fs");
 const { mkdir, readFile, writeFile } = require("node:fs/promises");
 const { join, resolve } = require("node:path");
 const { setTimeout: wait } = require("node:timers/promises");
-const { createGateway, listen, serverUrl } = require("./gateway.cjs");
+const {
+  createGateway,
+  listen,
+  serverUrl,
+  windowHeader,
+} = require("./gateway.cjs");
 const { DesktopDownloads } = require("./downloads.cjs");
+const { DownloadStore } = require("./store.cjs");
+const {
+  checkServerAddress,
+  readServerAddress,
+  saveServerAddress,
+} = require("./server-address.cjs");
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -25,6 +37,20 @@ let window;
 let web;
 let gateway;
 let service;
+let upstream;
+let store;
+let addressFile;
+let switching = false;
+let activeWindowKey;
+const mediaSessions = new WeakSet();
+const disconnectedSnapshot = {
+  profile: null,
+  offline: false,
+  connected: false,
+  authenticated: false,
+  quality: "video-1080p",
+  entries: [],
+};
 
 async function startWeb(directory, orchestrator) {
   const probe = http.createServer();
@@ -89,49 +115,92 @@ async function startWeb(directory, orchestrator) {
 
 function installBridge() {
   const methods = {
-    snapshot: () => service.snapshot(),
-    enqueue: (item) => service.enqueue(item),
-    action: (id, action) => service.action(id, action),
+    snapshot: () => service?.snapshot() ?? disconnectedSnapshot,
+    enqueue: (item) => service?.enqueue(item),
+    action: (id, action) => service?.action(id, action),
     checkpoint: (id, position, duration, complete) =>
-      service.checkpoint(id, position, duration, complete),
-    settings: (quality) => service.updateQuality(quality),
-    offline: (enabled) => service.setOffline(enabled),
-    lock: () => service.lock(),
+      service?.checkpoint(id, position, duration, complete),
+    settings: (quality) => service?.updateQuality(quality),
+    offline: (enabled) => service?.setOffline(enabled),
+    lock: () => service?.lock(),
+  };
+  const verify = (event) => {
+    const frame = event.senderFrame;
+    if (
+      !frame ||
+      !window ||
+      window.isDestroyed() ||
+      event.sender !== window.webContents ||
+      frame !== window.webContents.mainFrame
+    ) {
+      throw new Error("ZenStream requires its own window.");
+    }
+    const url = new URL(frame.url);
+    if (
+      url.origin !== gateway.origin ||
+      /^\/(api|socket\.io)(\/|$)/.test(url.pathname)
+    ) {
+      throw new Error("ZenStream requires its own window.");
+    }
+    return url;
   };
   for (const [name, handler] of Object.entries(methods)) {
     ipcMain.handle("downloads:" + name, (event, ...args) => {
-      if (
-        event.sender !== window.webContents ||
-        event.senderFrame !== window.webContents.mainFrame ||
-        new URL(event.senderFrame.url).origin !== gateway.origin ||
-        /^\/(api|socket\.io)(\/|$)/.test(
-          new URL(event.senderFrame.url).pathname,
-        )
-      ) {
-        throw new Error("Downloads are available inside ZenStream only.");
-      }
+      verify(event);
       return handler(...args);
     });
   }
+  ipcMain.handle("server:address", (event) => {
+    verify(event);
+    return upstream?.href ?? null;
+  });
+  ipcMain.handle("server:connect", async (event, value) => {
+    if (verify(event).pathname !== "/connect")
+      return { error: "Open the server setup screen first." };
+    if (switching) return { error: "ZenStream is already connecting." };
+    switching = true;
+    try {
+      const address = await checkServerAddress(value);
+      if (verify(event).pathname !== "/connect")
+        return { error: "The setup window was closed." };
+      await saveServerAddress(addressFile, address);
+      if (address.href === upstream?.href) {
+        await service?.setOffline(false);
+        await window.loadURL(gateway.origin + landingPage());
+      } else {
+        store.set("offline:" + address.href, false);
+        await openWindow(address, false);
+      }
+      return {};
+    } catch (error) {
+      return { error: error.message };
+    } finally {
+      switching = false;
+    }
+  });
 }
 
 async function launch() {
-  const upstream = serverUrl(
-    process.env.ZENSTREAM_ORCHESTRATOR_URL || "http://127.0.0.1:9090",
-  );
   let webOrigin = "http://127.0.0.1:1";
   const profileDirectory = app.getPath("userData");
   await mkdir(profileDirectory, { recursive: true });
+  addressFile = join(profileDirectory, "server-address");
+  store = new DownloadStore(join(profileDirectory, "offline"));
+  const saved = await readServerAddress(addressFile);
+  const developmentAddress = process.env.ZENSTREAM_ORCHESTRATOR_URL;
+  const initial =
+    saved ?? (developmentAddress ? serverUrl(developmentAddress) : null);
   const portFile = join(profileDirectory, "web-port");
   const port = Number(await readFile(portFile, "utf8").catch(() => "0"));
   const preferred =
     Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 0;
   const startGateway = (fallbackPort) =>
     createGateway(
-      upstream,
+      () => upstream,
       () => webOrigin,
       () => service?.offline === true,
       fallbackPort,
+      () => activeWindowKey,
     );
   gateway = await startGateway(preferred).catch((error) => {
     if (!preferred || error.code !== "EADDRINUSE") throw error;
@@ -141,23 +210,57 @@ async function launch() {
   const directory =
     process.env.ZENSTREAM_WEB_DIR || join(process.resourcesPath, "web");
   webOrigin = await startWeb(resolve(directory), gateway.origin);
-  window = new BrowserWindow({
+  installBridge();
+  await openWindow(initial, !saved && Boolean(developmentAddress));
+}
+
+function landingPage() {
+  if (!upstream) return "/connect";
+  const initial = service?.snapshot();
+  return initial?.profile && (initial.offline || !initial.connected)
+    ? "/downloads"
+    : "/";
+}
+
+async function openWindow(address, development) {
+  const previous = window;
+  const partition = development
+    ? undefined
+    : address
+      ? "persist:zenstream-" +
+        createHash("sha256").update(address.href).digest("hex")
+      : "zenstream-setup";
+  const wasMaximized = previous?.isMaximized();
+  const current = new BrowserWindow({
+    ...previous?.getBounds(),
     title: "ZenStream",
-    width: 1320,
-    height: 880,
+    width: previous?.getBounds().width ?? 1320,
+    height: previous?.getBounds().height ?? 880,
+    show: false,
     minWidth: 720,
     minHeight: 560,
     backgroundColor: "#080808",
     autoHideMenuBar: true,
     webPreferences: {
+      ...(partition && { partition }),
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: true,
       preload: join(__dirname, "preload.cjs"),
     },
   });
-  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-  window.webContents.on("will-navigate", (event, destination) => {
+  activeWindowKey = undefined;
+  gateway.disconnect();
+  service?.stop();
+  service = undefined;
+  window = current;
+  previous?.destroy();
+  upstream = address;
+  const key = randomUUID();
+  activeWindowKey = key;
+  const contentsId = current.webContents.id;
+  current.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  current.webContents.on("will-navigate", (event, destination) => {
     const url = new URL(destination);
     if (
       url.origin !== gateway.origin ||
@@ -165,28 +268,55 @@ async function launch() {
     )
       event.preventDefault();
   });
-  service = new DesktopDownloads({
-    upstream,
-    origin: gateway.origin,
-    cookies: window.webContents.session.cookies,
-    directory: join(app.getPath("userData"), "offline"),
-    onOffline: () => gateway.disconnect(),
-    changed: (snapshot) => {
-      if (!window.isDestroyed())
-        window.webContents.send("downloads:change", snapshot);
+  const browserSession = current.webContents.session;
+  browserSession.webRequest.onBeforeSendHeaders(
+    { urls: ["http://127.0.0.1/*", "ws://127.0.0.1/*"] },
+    (details, done) => {
+      const url = new URL(details.url);
+      const loopback =
+        url.origin === gateway.origin ||
+        url.origin === gateway.origin.replace("http:", "ws:");
+      if (
+        loopback &&
+        details.webContentsId === contentsId &&
+        /^\/(api|socket\.io)(\/|$)/.test(url.pathname)
+      ) {
+        done({
+          requestHeaders: { ...details.requestHeaders, [windowHeader]: key },
+        });
+      } else {
+        done({});
+      }
     },
-  });
-  protocol.handle("zenstream-local", (request) => service.local(request));
-  installBridge();
-  await service.probe();
-  const initial = service.snapshot();
-  await window.loadURL(
-    gateway.origin +
-      ((initial.offline || !initial.connected) && initial.profile
-        ? "/downloads"
-        : "/"),
   );
-  service.start();
+  if (!mediaSessions.has(browserSession)) {
+    browserSession.protocol.handle("zenstream-local", (request) =>
+      service &&
+      !window.isDestroyed() &&
+      window.webContents.session === browserSession
+        ? service.local(request)
+        : new Response(null, { status: 404 }),
+    );
+    mediaSessions.add(browserSession);
+  }
+  if (address) {
+    service = new DesktopDownloads({
+      upstream: address,
+      origin: gateway.origin,
+      cookies: browserSession.cookies,
+      store,
+      onOffline: () => gateway.disconnect(),
+      changed: (snapshot) => {
+        if (!current.isDestroyed() && window === current)
+          current.webContents.send("downloads:change", snapshot);
+      },
+    });
+    await service.probe();
+    service.start();
+  }
+  await current.loadURL(gateway.origin + landingPage());
+  if (wasMaximized) current.maximize();
+  current.show();
 }
 
 if (process.env.ZENSTREAM_DESKTOP_USER_DATA)

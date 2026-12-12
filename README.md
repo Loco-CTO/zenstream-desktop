@@ -8,13 +8,14 @@ The Electron host loads the companion ZenStream Web build through a loopback gat
 
 ## Configuration
 
-- `ZENSTREAM_ORCHESTRATOR_URL` is the Orchestrator address. It defaults to `http://127.0.0.1:9090`.
+- Desktop asks for the Orchestrator address on first launch. **Change server** reopens that screen from sign-in or the profile menu.
+- `ZENSTREAM_ORCHESTRATOR_URL` can preconfigure the address for development. A choice saved in the app takes precedence.
 - `ZENSTREAM_WEB_DIR` points to the companion Web checkout with its dependencies installed, or a directory containing its Next.js standalone build.
 - `ZENSTREAM_DESKTOP_USER_DATA` optionally isolates a development profile.
 
 ## Quick start
 
-Install the companion Web checkout's dependencies with `pnpm install`. Then set both addresses in your shell and use `npm ci` and `npm start` here. Sign in with your Orchestrator account, open a title, and select **Download**.
+Install the companion Web checkout’s dependencies with `pnpm install`. Set `ZENSTREAM_WEB_DIR` and run `npm ci` followed by `npm start` here. Enter your Orchestrator address, select **Connect**, then sign in. Open a title and select **Download** to save it.
 
 ## Deployment
 
