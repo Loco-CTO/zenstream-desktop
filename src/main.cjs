@@ -243,12 +243,12 @@ async function openWindow(address, development) {
     autoHideMenuBar: true,
     titleBarStyle: "hidden",
     ...(process.platform === "darwin"
-      ? { trafficLightPosition: { x: 18, y: 24 } }
+      ? { trafficLightPosition: { x: 18, y: 11 } }
       : {
           titleBarOverlay: {
             color: "#00000000",
-            symbolColor: "#d4d4d8",
-            height: 64,
+            symbolColor: "#dbd5e4",
+            height: 36,
           },
         }),
     webPreferences: {
