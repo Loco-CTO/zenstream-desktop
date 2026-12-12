@@ -15,6 +15,7 @@ function windowOpenHandler(ownerUrl, fullscreen = false) {
   const owner = new EventEmitter();
   const contents = new EventEmitter();
   owner.webContents = contents;
+  contents.ipc = new EventEmitter();
   owner.isFullScreen = () => fullscreen;
   contents.mainFrame = { url: ownerUrl };
   let handle;

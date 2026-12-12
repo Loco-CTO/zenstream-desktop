@@ -2,6 +2,7 @@ const { screen } = require("electron");
 
 function installPictureInPicture(owner, origin) {
   let floating;
+  let dragOrigin;
   const close = () => floating?.close();
   const contents = owner.webContents;
 
@@ -36,10 +37,28 @@ function installPictureInPicture(owner, origin) {
     };
   });
 
+  contents.ipc.on("pip:move", (event, start, x, y) => {
+    if (
+      !floating ||
+      floating.isDestroyed() ||
+      event.senderFrame !== contents.mainFrame ||
+      !contents.mainFrame.url.startsWith(origin + "/") ||
+      !Number.isSafeInteger(x) ||
+      !Number.isSafeInteger(y)
+    ) {
+      return;
+    }
+    if (start === true) dragOrigin = floating.getPosition();
+    if (dragOrigin) {
+      floating.setPosition(dragOrigin[0] + x, dragOrigin[1] + y);
+    }
+  });
+
   contents.on("did-create-window", (popup) => {
     floating = popup;
     popup.once("closed", () => {
       floating = undefined;
+      dragOrigin = undefined;
     });
     popup.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     popup.webContents.on("will-frame-navigate", (event) => event.preventDefault());

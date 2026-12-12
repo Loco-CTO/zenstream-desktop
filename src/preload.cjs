@@ -34,6 +34,10 @@ contextBridge.exposeInMainWorld("zenstreamDesktop", {
   settings: (quality) => ipcRenderer.invoke("downloads:settings", quality),
   offline: (enabled) => ipcRenderer.invoke("downloads:offline", enabled),
   lock: () => ipcRenderer.invoke("downloads:lock"),
+  ...(process.platform !== "linux" && {
+    movePictureInPicture: (start, x, y) =>
+      ipcRenderer.send("pip:move", start, x, y),
+  }),
   ...(process.platform === "win32" && {
     playback: {
       update: (state) => ipcRenderer.invoke("playback:update", state),
