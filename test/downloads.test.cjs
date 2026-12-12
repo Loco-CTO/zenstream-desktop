@@ -264,12 +264,27 @@ test("series downloads persist across restarts and only queue newly added episod
   await until(() => queue(restored).includes("episode-3"));
   assert.deepEqual(queue(restored), ["episode-2", "episode-3"]);
 
-  await restored.followSeries("series-1", false);
+  const items = restored.snapshot().entries;
+  await restored.action(items[0].id, "remove");
+  assert.equal(restored.snapshot().followedSeries.length, 1);
+  await restored.action(items[1].id, "remove");
   assert.deepEqual(restored.snapshot().followedSeries, []);
   newSeason.push(episode("episode-4"));
   restored.nextSeriesCheck = 0;
   await restored.refreshSeries();
-  assert.deepEqual(queue(restored), ["episode-2", "episode-3"]);
+  assert.deepEqual(queue(restored), []);
+
+  // A pre-upgrade follow may still exist even though its previously queued items were removed.
+  restored.store.set("series-follows:" + restored.profile.scope, [
+    { id: "series-1", title: "Caminandes", seen: ["episode-1"] },
+    { id: "unreleased", title: "Unreleased", seen: [] },
+  ]);
+  restored.stop();
+  const upgraded = new DesktopDownloads({ ...settings, store: restored.store });
+  assert.deepEqual(upgraded.snapshot().followedSeries, [
+    { id: "unreleased", title: "Unreleased" },
+  ]);
+  upgraded.stop();
 });
 
 test("prepares exactly one item ahead during transfer and reuses its ready asset", async (context) => {

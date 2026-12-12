@@ -58,11 +58,10 @@ class DownloadStore {
       .run(entry.id, profile, entry.itemId, JSON.stringify(entry));
   }
 
-  writeMany(profile, entries, setting) {
+  transaction(write) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      for (const entry of entries) this.write(profile, entry);
-      if (setting) this.set(setting.key, setting.value);
+      write();
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -70,10 +69,20 @@ class DownloadStore {
     }
   }
 
-  delete(profile, id) {
-    this.db
-      .prepare("DELETE FROM downloads WHERE profile=? AND id=?")
-      .run(profile, id);
+  writeMany(profile, entries, setting) {
+    this.transaction(() => {
+      for (const entry of entries) this.write(profile, entry);
+      if (setting) this.set(setting.key, setting.value);
+    });
+  }
+
+  delete(profile, id, setting) {
+    this.transaction(() => {
+      this.db
+        .prepare("DELETE FROM downloads WHERE profile=? AND id=?")
+        .run(profile, id);
+      if (setting) this.set(setting.key, setting.value);
+    });
   }
 
   folder(id) {

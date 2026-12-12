@@ -79,6 +79,13 @@ function itemSnapshot(item) {
   };
 }
 
+function belongsToSeries(entry, follow) {
+  return (
+    entry.type === "Episode" &&
+    (entry.parentId === follow.id || follow.seen?.includes(entry.itemId))
+  );
+}
+
 class DesktopDownloads {
   constructor({
     upstream,
@@ -97,6 +104,7 @@ class DesktopDownloads {
     this.onOffline = onOffline;
     this.profileKey = "profile:" + upstream.href;
     this.profile = this.store.get(this.profileKey, null);
+    if (this.profile) this.pruneEmptySeriesFollows(this.profile.scope);
     this.modeKey = "offline:" + upstream.href;
     this.offline = Boolean(this.profile) && this.store.get(this.modeKey, false);
     this.quality = this.store.get("quality", "original");
@@ -230,6 +238,7 @@ class DesktopDownloads {
         this.running?.controller.abort();
         this.preparing?.controller.abort();
         this.resetSeriesChecks();
+        this.pruneEmptySeriesFollows(scope);
       } else if (reconnecting) {
         this.nextSeriesCheck = 0;
       }
@@ -302,6 +311,19 @@ class DesktopDownloads {
 
   seriesFollows(scope) {
     return this.store.get("series-follows:" + scope, []);
+  }
+
+  pruneEmptySeriesFollows(scope) {
+    const follows = this.seriesFollows(scope);
+    if (!follows.some((follow) => follow.seen?.length)) return;
+    const entries = this.store.list(scope);
+    const remaining = follows.filter(
+      (follow) =>
+        !follow.seen?.length ||
+        entries.some((item) => belongsToSeries(item, follow)),
+    );
+    if (remaining.length !== follows.length)
+      this.store.set("series-follows:" + scope, remaining);
   }
 
   resetSeriesChecks() {
@@ -502,7 +524,21 @@ class DesktopDownloads {
         retry: entry.status === "failed",
       });
     } else if (action === "remove") {
-      this.store.delete(scope, id);
+      const follows = entry.type === "Episode" ? this.seriesFollows(scope) : [];
+      let setting;
+      if (follows.some((follow) => belongsToSeries(entry, follow))) {
+        const remaining = this.store
+          .list(scope)
+          .filter((item) => item.id !== id);
+        const value = follows.filter(
+          (follow) =>
+            !belongsToSeries(entry, follow) ||
+            remaining.some((item) => belongsToSeries(item, follow)),
+        );
+        if (value.length !== follows.length)
+          setting = { key: "series-follows:" + scope, value };
+      }
+      this.store.delete(scope, id, setting);
       const job = [this.running, this.preparing].find((job) => job?.id === id);
       if (job) {
         job.controller.abort();
