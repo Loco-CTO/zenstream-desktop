@@ -22,6 +22,7 @@ const {
 const { DesktopDownloads } = require("./downloads.cjs");
 const { DownloadStore } = require("./store.cjs");
 const { createTaskbarPlayback } = require("./taskbar-playback.cjs");
+const { installPictureInPicture } = require("./picture-in-picture.cjs");
 const {
   checkServerAddress,
   readServerAddress,
@@ -298,7 +299,7 @@ async function openWindow(address, development) {
   const key = randomUUID();
   activeWindowKey = key;
   const contentsId = current.webContents.id;
-  current.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  installPictureInPicture(current, gateway.origin);
   const syncFullscreen = () => {
     current.webContents.send("window:fullscreen", current.isFullScreen());
   };

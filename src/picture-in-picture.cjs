@@ -1,0 +1,63 @@
+const { screen } = require("electron");
+
+function installPictureInPicture(owner, origin) {
+  let floating;
+  const close = () => floating?.close();
+  const contents = owner.webContents;
+
+  contents.setWindowOpenHandler(({ url, frameName, disposition, referrer }) => {
+    if (
+      floating ||
+      owner.isFullScreen() ||
+      url !== "about:blank" ||
+      frameName !== "zenstream-picture-in-picture" ||
+      disposition !== "new-window" ||
+      !referrer.url.startsWith(origin + "/")
+    ) {
+      return { action: "deny" };
+    }
+    return {
+      action: "allow",
+      outlivesOpener: false,
+      overrideBrowserWindowOptions: {
+        frame: false,
+        show: false,
+        alwaysOnTop: true,
+        fullscreenable: false,
+        skipTaskbar: true,
+        autoHideMenuBar: true,
+        backgroundColor: "#101014",
+        minWidth: 320,
+        minHeight: 180,
+        webPreferences: { preload: undefined },
+      },
+    };
+  });
+
+  contents.on("did-create-window", (popup) => {
+    floating = popup;
+    popup.once("closed", () => {
+      floating = undefined;
+    });
+    popup.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    popup.webContents.on("will-frame-navigate", (event) => event.preventDefault());
+    const area = screen.getDisplayMatching(owner.getBounds()).workArea;
+    const { width, height } = popup.getBounds();
+    popup.setPosition(
+      Math.max(area.x, area.x + area.width - width - 20),
+      Math.max(area.y, area.y + area.height - height - 20),
+    );
+    popup.show();
+    popup.setAlwaysOnTop(true, "floating");
+  });
+
+  contents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
+    if (isMainFrame && !isSameDocument) close();
+  });
+  owner.on("enter-full-screen", close);
+  owner.on("enter-html-full-screen", close);
+  owner.on("closed", () => floating?.destroy());
+  contents.on("render-process-gone", () => floating?.destroy());
+}
+
+module.exports = { installPictureInPicture };
