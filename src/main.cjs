@@ -222,6 +222,8 @@ function landingPage() {
     : "/";
 }
 
+const TITLE_BAR_HEIGHT = 28;
+
 async function openWindow(address, development) {
   const previous = window;
   const partition = development
@@ -243,12 +245,12 @@ async function openWindow(address, development) {
     autoHideMenuBar: true,
     titleBarStyle: "hidden",
     ...(process.platform === "darwin"
-      ? { trafficLightPosition: { x: 18, y: 11 } }
+      ? { trafficLightPosition: { x: 18, y: 7 } }
       : {
           titleBarOverlay: {
             color: "#00000000",
             symbolColor: "#dbd5e4",
-            height: 36,
+            height: TITLE_BAR_HEIGHT,
           },
         }),
     webPreferences: {
@@ -270,6 +272,24 @@ async function openWindow(address, development) {
   activeWindowKey = key;
   const contentsId = current.webContents.id;
   current.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  current.webContents.on("dom-ready", () => {
+    // Chromium can select either the root or body for its viewport scrollbar.
+    void current.webContents
+      .insertCSS(
+        `
+      html:not(:has(:fullscreen))::-webkit-scrollbar:vertical,
+      html:not(:has(:fullscreen)) body::-webkit-scrollbar:vertical {
+        background: linear-gradient(#0e0e12 0 ${TITLE_BAR_HEIGHT}px, transparent ${TITLE_BAR_HEIGHT}px);
+      }
+
+      html:not(:has(:fullscreen))::-webkit-scrollbar-track:vertical,
+      html:not(:has(:fullscreen)) body::-webkit-scrollbar-track:vertical {
+        margin-top: ${TITLE_BAR_HEIGHT}px;
+      }
+    `,
+      )
+      .catch(() => undefined);
+  });
   current.webContents.on("will-navigate", (event, destination) => {
     const url = new URL(destination);
     if (
