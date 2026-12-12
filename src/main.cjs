@@ -1,4 +1,11 @@
-const { app, BrowserWindow, dialog, ipcMain, protocol } = require("electron");
+const {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  nativeImage,
+  protocol,
+} = require("electron");
 const { spawn } = require("node:child_process");
 const { createHash, randomUUID } = require("node:crypto");
 const http = require("node:http");
@@ -34,6 +41,7 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let window;
+let windowIcon;
 let web;
 let gateway;
 let service;
@@ -207,9 +215,18 @@ async function launch() {
     return startGateway(0);
   });
   await writeFile(portFile, new URL(gateway.origin).port);
-  const directory =
-    process.env.ZENSTREAM_WEB_DIR || join(process.resourcesPath, "web");
-  webOrigin = await startWeb(resolve(directory), gateway.origin);
+  const directory = resolve(
+    process.env.ZENSTREAM_WEB_DIR || join(process.resourcesPath, "web"),
+  );
+  const publicDirectory = join(directory, "public");
+  const desktopIcon = nativeImage.createFromPath(
+    join(publicDirectory, "desktop-icon.png"),
+  );
+  windowIcon = desktopIcon.isEmpty()
+    ? nativeImage.createFromPath(join(publicDirectory, "icon.png"))
+    : desktopIcon;
+  if (!windowIcon.isEmpty()) app.dock?.setIcon(windowIcon);
+  webOrigin = await startWeb(directory, gateway.origin);
   installBridge();
   await openWindow(initial, !saved && Boolean(developmentAddress));
 }
@@ -223,6 +240,7 @@ function landingPage() {
 }
 
 const TITLE_BAR_HEIGHT = 28;
+const TITLE_BAR_COLOR = "#111111";
 
 async function openWindow(address, development) {
   const previous = window;
@@ -236,6 +254,7 @@ async function openWindow(address, development) {
   const current = new BrowserWindow({
     ...previous?.getBounds(),
     title: "ZenStream",
+    ...(!windowIcon.isEmpty() && { icon: windowIcon }),
     width: previous?.getBounds().width ?? 1320,
     height: previous?.getBounds().height ?? 880,
     show: false,
@@ -249,7 +268,7 @@ async function openWindow(address, development) {
       : {
           titleBarOverlay: {
             color: "#00000000",
-            symbolColor: "#dbd5e4",
+            symbolColor: "#c7c7c7",
             height: TITLE_BAR_HEIGHT,
           },
         }),
@@ -277,9 +296,11 @@ async function openWindow(address, development) {
     void current.webContents
       .insertCSS(
         `
+      :root { --zenstream-window-color: ${TITLE_BAR_COLOR}; }
+
       html:not(:has(:fullscreen))::-webkit-scrollbar:vertical,
       html:not(:has(:fullscreen)) body::-webkit-scrollbar:vertical {
-        background: linear-gradient(#0e0e12 0 ${TITLE_BAR_HEIGHT}px, transparent ${TITLE_BAR_HEIGHT}px);
+        background: linear-gradient(${TITLE_BAR_COLOR} 0 ${TITLE_BAR_HEIGHT}px, transparent ${TITLE_BAR_HEIGHT}px);
       }
 
       html:not(:has(:fullscreen))::-webkit-scrollbar-track:vertical,
