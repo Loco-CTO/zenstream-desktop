@@ -231,36 +231,41 @@ class DesktopDownloads {
     }
   }
 
-  async enqueue(item) {
+  async enqueue(selection) {
+    const items = Array.isArray(selection) ? selection : [selection];
     if (!this.authenticated) await this.probe();
-    if (!this.profile || !this.authenticated || this.offline)
+    if (this.stopped || !this.profile || !this.authenticated || this.offline)
       throw new Error("Connect and sign in to start a download.");
-    const metadata = itemSnapshot(item);
-    const duplicate = this.store
-      .list(this.profile.scope)
-      .find((entry) => entry.itemId === metadata.itemId);
-    if (!duplicate) {
-      const preferred =
+
+    const scope = this.profile.scope;
+    const known = new Set(this.store.list(scope).map((entry) => entry.itemId));
+    const entries = [];
+    for (const item of items) {
+      const metadata = itemSnapshot(item);
+      if (known.has(metadata.itemId)) continue;
+      const quality =
         metadata.type === "Audio" || metadata.type === "MusicAlbum"
           ? "audio-256k"
           : this.quality;
-      if (!this.supported.includes(preferred))
+      if (!this.supported.includes(quality))
         throw new Error(
           "Orchestrator cannot prepare the selected offline format.",
         );
-      this.store.write(this.profile.scope, {
+      known.add(metadata.itemId);
+      entries.push({
         ...metadata,
         id: randomUUID(),
-        quality: preferred,
+        quality,
         status: "queued",
         received: 0,
         total: 0,
         pending: [],
-        resumeAt: metadata.resumeAt,
       });
-      this.emit();
-      this.pump();
     }
+    if (entries.length === 0) return;
+    this.store.writeMany(scope, entries);
+    this.emit();
+    this.pump();
   }
 
   async action(id, action) {

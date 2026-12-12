@@ -113,3 +113,46 @@ test("downloads resume from disk and play with subtitles after restarting offlin
   assert.equal(restored.snapshot().entries.length, 0);
   assert.equal((await restored.local(new Request(entry.url))).status, 404);
 });
+
+test("batch enqueue validates every item before writing and deduplicates existing and repeated items", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-queue-"));
+  const address = "http://127.0.0.1:1";
+  let changes = 0;
+  const desktop = new DesktopDownloads({
+    upstream: new URL(address),
+    origin: address,
+    directory,
+    cookies: { get: async () => [] },
+    changed: () => {
+      changes += 1;
+    },
+  });
+  desktop.pump = () => {};
+  desktop.authenticated = true;
+  desktop.profile = { scope: "preview", username: "Preview" };
+  desktop.supported = [desktop.quality, "audio-256k"];
+  context.after(async () => {
+    desktop.stop();
+    desktop.store.db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const episode = { Id: "episode", Name: "Episode", Type: "Episode" };
+  const track = { Id: "track", Name: "Track", Type: "Audio" };
+  await assert.rejects(
+    desktop.enqueue([episode, { Id: "series", Type: "Series" }]),
+    /cannot be downloaded/,
+  );
+  assert.equal(desktop.snapshot().entries.length, 0);
+  assert.equal(changes, 0);
+
+  await desktop.enqueue([episode, episode, track]);
+  await desktop.enqueue([episode, track]);
+  assert.equal(changes, 1);
+  assert.deepEqual(
+    desktop.snapshot().entries.map((entry) => [entry.itemId, entry.quality]),
+    [
+      ["track", "audio-256k"],
+      ["episode", desktop.quality],
+    ],
+  );
+});

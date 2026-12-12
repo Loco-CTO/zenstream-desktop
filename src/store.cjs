@@ -58,6 +58,17 @@ class DownloadStore {
       .run(entry.id, profile, entry.itemId, JSON.stringify(entry));
   }
 
+  writeMany(profile, entries) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const entry of entries) this.write(profile, entry);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   delete(profile, id) {
     this.db
       .prepare("DELETE FROM downloads WHERE profile=? AND id=?")
