@@ -12,7 +12,9 @@ function installPictureInPicture(owner, origin) {
       url !== "about:blank" ||
       frameName !== "zenstream-picture-in-picture" ||
       disposition !== "new-window" ||
-      !referrer.url.startsWith(origin + "/")
+      !contents.mainFrame.url.startsWith(origin + "/") ||
+      // ZenStream omits the referrer in production.
+      (referrer.url && !referrer.url.startsWith(origin + "/"))
     ) {
       return { action: "deny" };
     }
