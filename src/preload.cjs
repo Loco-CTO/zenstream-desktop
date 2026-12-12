@@ -8,6 +8,13 @@ window.addEventListener(
   { once: true },
 );
 
+ipcRenderer.on("window:fullscreen", (_event, fullscreen) => {
+  document.documentElement?.toggleAttribute(
+    "data-zenstream-fullscreen",
+    fullscreen === true,
+  );
+});
+
 contextBridge.exposeInMainWorld("zenstreamDesktop", {
   serverAddress: () => ipcRenderer.invoke("server:address"),
   connectServer: (address) => ipcRenderer.invoke("server:connect", address),

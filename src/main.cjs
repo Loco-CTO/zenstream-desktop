@@ -299,24 +299,15 @@ async function openWindow(address, development) {
   activeWindowKey = key;
   const contentsId = current.webContents.id;
   current.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  const syncFullscreen = () => {
+    current.webContents.send("window:fullscreen", current.isFullScreen());
+  };
+  current.on("enter-full-screen", syncFullscreen);
+  current.on("leave-full-screen", syncFullscreen);
   current.webContents.on("dom-ready", () => {
-    // Chromium can select either the root or body for its viewport scrollbar.
+    syncFullscreen();
     void current.webContents
-      .insertCSS(
-        `
-      :root { --zenstream-window-color: ${TITLE_BAR_COLOR}; }
-
-      html:not(:has(:fullscreen))::-webkit-scrollbar:vertical,
-      html:not(:has(:fullscreen)) body::-webkit-scrollbar:vertical {
-        background: linear-gradient(${TITLE_BAR_COLOR} 0 ${TITLE_BAR_HEIGHT}px, transparent ${TITLE_BAR_HEIGHT}px);
-      }
-
-      html:not(:has(:fullscreen))::-webkit-scrollbar-track:vertical,
-      html:not(:has(:fullscreen)) body::-webkit-scrollbar-track:vertical {
-        margin-top: ${TITLE_BAR_HEIGHT}px;
-      }
-    `,
-      )
+      .insertCSS(`:root { --zenstream-window-color: ${TITLE_BAR_COLOR}; }`)
       .catch(() => undefined);
   });
   current.webContents.on("will-navigate", (event, destination) => {
