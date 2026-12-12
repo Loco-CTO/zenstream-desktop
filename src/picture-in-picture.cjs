@@ -49,7 +49,8 @@ function installPictureInPicture(owner, origin) {
       Math.max(area.x, area.x + area.width - width - 20),
       Math.max(area.y, area.y + area.height - height - 20),
     );
-    popup.show();
+    if (process.platform === "linux") popup.show();
+    else popup.showInactive();
     popup.setAlwaysOnTop(true, "floating");
   });
 
