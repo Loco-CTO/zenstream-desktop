@@ -7,7 +7,7 @@ const { pipeline } = require("node:stream/promises");
 const { setTimeout: delay } = require("node:timers/promises");
 const { DownloadStore } = require("./store.cjs");
 
-const qualities = ["video-720p", "video-1080p"];
+const qualities = ["original", "video-720p", "video-1080p"];
 const seriesCheckInterval = 5 * 60 * 1000;
 const active = ["queued", "preparing", "downloading"];
 const assetPending = ["queued", "preparing", "running"];
@@ -99,7 +99,7 @@ class DesktopDownloads {
     this.profile = this.store.get(this.profileKey, null);
     this.modeKey = "offline:" + upstream.href;
     this.offline = Boolean(this.profile) && this.store.get(this.modeKey, false);
-    this.quality = this.store.get("quality", "video-1080p");
+    this.quality = this.store.get("quality", "original");
     this.connected = false;
     this.authenticated = false;
     this.seriesController = new AbortController();
@@ -280,7 +280,7 @@ class DesktopDownloads {
       if (known.has(metadata.itemId)) continue;
       const quality =
         metadata.type === "Audio" || metadata.type === "MusicAlbum"
-          ? "audio-256k"
+          ? "original"
           : this.quality;
       if (!this.supported.includes(quality))
         throw new Error(
@@ -830,13 +830,26 @@ class DesktopDownloads {
       signal.throwIfAborted();
       await rm(join(folder, "media"), { force: true });
       await rename(partial, join(folder, "media"));
+      const sourceMime = text(asset.mimeType, 128)
+        .split(";")[0]
+        .trim()
+        .toLowerCase();
+      const mime = /^(?:(?:video|audio)\/[a-z0-9.+-]+|application\/ogg)$/.test(
+        sourceMime,
+      )
+        ? sourceMime
+        : entry.quality === "original"
+          ? "application/octet-stream"
+          : entry.type === "Audio"
+            ? "audio/mp4"
+            : "video/mp4";
       write({
         status: "saved",
         received: asset.sizeBytes,
         total: asset.sizeBytes,
         files,
         duration: asset.durationSeconds ?? 0,
-        mime: entry.type === "Audio" ? "audio/mp4" : "video/mp4",
+        mime,
       });
     } catch (error) {
       if (signal.aborted) return;

@@ -12,6 +12,7 @@ function previewServer({
   duration = 90,
   slow = false,
   assetState = () => "ready",
+  originalMime = "video/mp4",
   holdTransfer,
 }) {
   const serverId = "desktop-preview";
@@ -167,7 +168,7 @@ function previewServer({
         json(response, {
           enabled: true,
           serverInstanceId: serverId,
-          profiles: ["video-720p", "video-1080p", "audio-256k"],
+          profiles: ["original", "video-720p", "video-1080p", "audio-256k"],
         });
         return;
       }
@@ -214,12 +215,15 @@ function previewServer({
           return;
         }
         const id = randomUUID();
-        const bytes = body.profile.startsWith("audio")
-          ? (audio ?? video)
-          : video;
-        const mime = body.profile.startsWith("audio")
-          ? "audio/mp4"
-          : "video/mp4";
+        const isAudio = body.itemId === track.id;
+        const bytes = isAudio ? (audio ?? video) : video;
+        const mime = isAudio
+          ? body.profile === "original"
+            ? "audio/flac"
+            : "audio/mp4"
+          : body.profile === "original"
+            ? originalMime
+            : "video/mp4";
         const record = {
           id,
           itemId: body.itemId,

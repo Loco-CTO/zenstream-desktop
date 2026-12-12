@@ -40,6 +40,7 @@ test("downloads resume from disk and play with subtitles after restarting offlin
     video: bytes,
     artwork: Buffer.from("artwork"),
     slow: true,
+    originalMime: "video/x-matroska",
   });
   const address = await listen(server);
   const directory = await mkdtemp(join(tmpdir(), "zenstream-downloads-"));
@@ -89,10 +90,12 @@ test("downloads resume from disk and play with subtitles after restarting offlin
   assert.equal(snapshot.offline, true);
   assert.equal(snapshot.entries.length, 1);
   const entry = snapshot.entries[0];
+  assert.equal(entry.quality, "original");
   const response = await restored.local(
     new Request(entry.url, { headers: { Range: "bytes=1000-1010" } }),
   );
   assert.equal(response.status, 206);
+  assert.equal(response.headers.get("content-type"), "video/x-matroska");
   assert.deepEqual(
     Buffer.from(await response.arrayBuffer()),
     bytes.subarray(1000, 1011),
@@ -130,7 +133,10 @@ test("batch enqueue validates every item before writing and deduplicates existin
   desktop.pump = () => {};
   desktop.authenticated = true;
   desktop.profile = { scope: "preview", username: "Preview" };
-  desktop.supported = [desktop.quality, "audio-256k"];
+  assert.equal(desktop.snapshot().quality, "original");
+  desktop.supported = ["original", "video-1080p"];
+  desktop.updateQuality("video-1080p");
+  const changesBeforeEnqueue = changes;
   context.after(async () => {
     desktop.stop();
     desktop.store.db.close();
@@ -143,15 +149,15 @@ test("batch enqueue validates every item before writing and deduplicates existin
     /cannot be downloaded/,
   );
   assert.equal(desktop.snapshot().entries.length, 0);
-  assert.equal(changes, 0);
+  assert.equal(changes, changesBeforeEnqueue);
 
   await desktop.enqueue([episode, episode, track]);
   await desktop.enqueue([episode, track]);
-  assert.equal(changes, 1);
+  assert.equal(changes, changesBeforeEnqueue + 1);
   assert.deepEqual(
     desktop.snapshot().entries.map((entry) => [entry.itemId, entry.quality]),
     [
-      ["track", "audio-256k"],
+      ["track", "original"],
       ["episode", desktop.quality],
     ],
   );
@@ -184,7 +190,7 @@ test("series downloads persist across restarts and only queue newly added episod
         return respond({
           enabled: true,
           serverInstanceId: "server",
-          profiles: ["video-1080p"],
+          profiles: ["original", "video-1080p"],
         });
       case "/api/account/sync":
         return respond({ acknowledgements: [] });

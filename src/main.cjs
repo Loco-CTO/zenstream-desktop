@@ -58,7 +58,7 @@ const disconnectedSnapshot = {
   offline: false,
   connected: false,
   authenticated: false,
-  quality: "video-1080p",
+  quality: "original",
   entries: [],
   followedSeries: [],
 };
