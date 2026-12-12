@@ -21,6 +21,7 @@ const {
 } = require("./gateway.cjs");
 const { DesktopDownloads } = require("./downloads.cjs");
 const { DownloadStore } = require("./store.cjs");
+const { createTaskbarPlayback } = require("./taskbar-playback.cjs");
 const {
   checkServerAddress,
   readServerAddress,
@@ -42,6 +43,7 @@ protocol.registerSchemesAsPrivileged([
 
 let window;
 let windowIcon;
+let taskbarPlayback;
 let web;
 let gateway;
 let service;
@@ -156,6 +158,12 @@ function installBridge() {
     ipcMain.handle("downloads:" + name, (event, ...args) => {
       verify(event);
       return handler(...args);
+    });
+  }
+  if (process.platform === "win32") {
+    ipcMain.handle("playback:update", (event, state) => {
+      verify(event);
+      taskbarPlayback?.(state);
     });
   }
   ipcMain.handle("server:address", (event) => {
@@ -281,6 +289,8 @@ async function openWindow(address, development) {
   service?.stop();
   service = undefined;
   window = current;
+  taskbarPlayback =
+    process.platform === "win32" ? createTaskbarPlayback(current) : undefined;
   previous?.destroy();
   upstream = address;
   const key = randomUUID();

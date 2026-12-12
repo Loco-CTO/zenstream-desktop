@@ -25,6 +25,16 @@ contextBridge.exposeInMainWorld("zenstreamDesktop", {
   settings: (quality) => ipcRenderer.invoke("downloads:settings", quality),
   offline: (enabled) => ipcRenderer.invoke("downloads:offline", enabled),
   lock: () => ipcRenderer.invoke("downloads:lock"),
+  ...(process.platform === "win32" && {
+    playback: {
+      update: (state) => ipcRenderer.invoke("playback:update", state),
+      onAction: (listener) => {
+        const wrapped = (_event, action) => listener(action);
+        ipcRenderer.on("playback:action", wrapped);
+        return () => ipcRenderer.removeListener("playback:action", wrapped);
+      },
+    },
+  }),
   onChange: (listener) => {
     const wrapped = (_event, snapshot) => listener(snapshot);
     ipcRenderer.on("downloads:change", wrapped);
