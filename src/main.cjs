@@ -218,13 +218,9 @@ async function launch() {
   const directory = resolve(
     process.env.ZENSTREAM_WEB_DIR || join(process.resourcesPath, "web"),
   );
-  const publicDirectory = join(directory, "public");
-  const desktopIcon = nativeImage.createFromPath(
-    join(publicDirectory, "desktop-icon.png"),
+  windowIcon = nativeImage.createFromPath(
+    join(directory, "public", "icon.png"),
   );
-  windowIcon = desktopIcon.isEmpty()
-    ? nativeImage.createFromPath(join(publicDirectory, "icon.png"))
-    : desktopIcon;
   if (!windowIcon.isEmpty()) app.dock?.setIcon(windowIcon);
   webOrigin = await startWeb(directory, gateway.origin);
   installBridge();
