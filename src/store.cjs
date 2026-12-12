@@ -58,10 +58,11 @@ class DownloadStore {
       .run(entry.id, profile, entry.itemId, JSON.stringify(entry));
   }
 
-  writeMany(profile, entries) {
+  writeMany(profile, entries, setting) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const entry of entries) this.write(profile, entry);
+      if (setting) this.set(setting.key, setting.value);
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");

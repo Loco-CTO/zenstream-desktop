@@ -60,6 +60,7 @@ const disconnectedSnapshot = {
   authenticated: false,
   quality: "video-1080p",
   entries: [],
+  followedSeries: [],
 };
 
 async function startWeb(directory, orchestrator) {
@@ -127,6 +128,7 @@ function installBridge() {
   const methods = {
     snapshot: () => service?.snapshot() ?? disconnectedSnapshot,
     enqueue: (item) => service?.enqueue(item),
+    followSeries: (id, enabled) => service?.followSeries(id, enabled),
     action: (id, action) => service?.action(id, action),
     checkpoint: (id, position, duration, complete) =>
       service?.checkpoint(id, position, duration, complete),

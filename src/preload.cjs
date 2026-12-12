@@ -13,6 +13,8 @@ contextBridge.exposeInMainWorld("zenstreamDesktop", {
   connectServer: (address) => ipcRenderer.invoke("server:connect", address),
   snapshot: () => ipcRenderer.invoke("downloads:snapshot"),
   enqueue: (item) => ipcRenderer.invoke("downloads:enqueue", item),
+  followSeries: (id, enabled) =>
+    ipcRenderer.invoke("downloads:followSeries", id, enabled),
   action: (id, action) => ipcRenderer.invoke("downloads:action", id, action),
   checkpoint: (id, position, duration, complete) =>
     ipcRenderer.invoke(

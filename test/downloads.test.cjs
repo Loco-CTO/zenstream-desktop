@@ -156,3 +156,112 @@ test("batch enqueue validates every item before writing and deduplicates existin
     ],
   );
 });
+
+test("series downloads persist across restarts and only queue newly added episodes", async (context) => {
+  const { createServer } = require("node:http");
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-series-"));
+  const series = {
+    id: "series-1",
+    name: "Caminandes",
+    type: "series",
+    libraryId: "shows",
+  };
+  const episode = (id) => ({ id, name: id, type: "episode", seasonNumber: 1 });
+  const firstSeason = [episode("episode-1"), episode("episode-2")];
+  const seasons = [{ id: "season-1", type: "season" }];
+  const newSeason = [];
+
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    const respond = (body) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    switch (url.pathname) {
+      case "/api/auth/me":
+        return respond({ user: { id: "alice" } });
+      case "/api/offline/capabilities":
+        return respond({
+          enabled: true,
+          serverInstanceId: "server",
+          profiles: ["video-1080p"],
+        });
+      case "/api/account/sync":
+        return respond({ acknowledgements: [] });
+      case "/api/catalog/items/series-1":
+        return respond(series);
+      case "/api/catalog/items": {
+        const parent = url.searchParams.get("parentId");
+        const page = Number(url.searchParams.get("page"));
+        assert.equal(url.searchParams.get("libraryId"), "shows");
+        const items =
+          parent === series.id
+            ? seasons
+            : parent === "season-1"
+              ? firstSeason
+              : newSeason;
+        return respond({
+          items: items.slice(page - 1, page),
+          total: items.length,
+        });
+      }
+      default:
+        res.writeHead(404).end();
+    }
+  });
+  const address = await listen(server);
+  const settings = {
+    upstream: new URL(address),
+    origin: address,
+    directory,
+    changed() {},
+    cookies: { get: async () => [] },
+  };
+  const desktop = new DesktopDownloads(settings);
+  desktop.pump = () => {};
+  let restored;
+  context.after(async () => {
+    desktop.stop();
+    restored?.stop();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    desktop.store.db.close();
+    restored?.store.db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  await desktop.probe();
+  await desktop.followSeries("series-1", true);
+  assert.deepEqual(desktop.snapshot().followedSeries, [
+    { id: "series-1", title: "Caminandes" },
+  ]);
+  const queue = (service) =>
+    service
+      .snapshot()
+      .entries.map(({ itemId }) => itemId)
+      .sort();
+  assert.deepEqual(queue(desktop), ["episode-1", "episode-2"]);
+  const removed = desktop
+    .snapshot()
+    .entries.find(({ itemId }) => itemId === "episode-1");
+  await desktop.action(removed.id, "remove");
+
+  await desktop.setOffline(true);
+  desktop.stop();
+  seasons.push({ id: "season-2", type: "season" });
+  newSeason.push(episode("episode-3"));
+  restored = new DesktopDownloads(settings);
+  restored.pump = () => {};
+  assert.equal(restored.snapshot().offline, true);
+  assert.deepEqual(queue(restored), ["episode-2"]);
+  await restored.setOffline(false);
+  await until(() => queue(restored).includes("episode-3"));
+  assert.deepEqual(queue(restored), ["episode-2", "episode-3"]);
+
+  await restored.followSeries("series-1", false);
+  assert.deepEqual(restored.snapshot().followedSeries, []);
+  newSeason.push(episode("episode-4"));
+  restored.nextSeriesCheck = 0;
+  await restored.refreshSeries();
+  assert.deepEqual(queue(restored), ["episode-2", "episode-3"]);
+});

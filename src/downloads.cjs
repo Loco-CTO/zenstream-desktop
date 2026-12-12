@@ -8,6 +8,7 @@ const { setTimeout: delay } = require("node:timers/promises");
 const { DownloadStore } = require("./store.cjs");
 
 const qualities = ["video-720p", "video-1080p"];
+const seriesCheckInterval = 5 * 60 * 1000;
 const active = ["queued", "preparing", "downloading"];
 const idPattern = /^[a-f0-9-]{36}$/i;
 const sessionCookie =
@@ -100,6 +101,8 @@ class DesktopDownloads {
     this.quality = this.store.get("quality", "video-1080p");
     this.connected = false;
     this.authenticated = false;
+    this.seriesController = new AbortController();
+    this.nextSeriesCheck = 0;
   }
 
   snapshot() {
@@ -109,6 +112,12 @@ class DesktopDownloads {
       connected: this.connected,
       authenticated: this.authenticated,
       quality: this.quality,
+      followedSeries: this.profile
+        ? this.seriesFollows(this.profile.scope).map(({ id, title }) => ({
+            id,
+            title,
+          }))
+        : [],
       entries: this.store
         .list(this.profile?.scope)
         .map(({ files, assetId, selectionId, ...entry }) => ({
@@ -202,12 +211,26 @@ class DesktopDownloads {
     ]);
     try {
       const { user } = await this.json("/api/auth/me", signal);
+      const reconnecting = !this.connected || !this.authenticated;
       this.connected = true;
-      if (!user?.id) return;
+      if (!user?.id) {
+        this.authenticated = false;
+        this.resetSeriesChecks();
+        return;
+      }
       const info = await this.json("/api/offline/capabilities", signal);
-      if (!info.enabled || !info.serverInstanceId) return;
+      if (!info.enabled || !info.serverInstanceId) {
+        this.authenticated = false;
+        this.resetSeriesChecks();
+        return;
+      }
       const scope = JSON.stringify([info.serverInstanceId, user.id]);
-      if (this.profile?.scope !== scope) this.running?.controller.abort();
+      if (this.profile?.scope !== scope) {
+        this.running?.controller.abort();
+        this.resetSeriesChecks();
+      } else if (reconnecting) {
+        this.nextSeriesCheck = 0;
+      }
       this.profile = {
         scope,
         username: user.username || "ZenStream",
@@ -220,10 +243,12 @@ class DesktopDownloads {
       this.authenticated = true;
       this.store.set(this.profileKey, this.profile);
       void this.sync();
+      void this.refreshSeries();
     } catch (error) {
       if (controller.signal.aborted) return;
       this.connected = error instanceof HttpError;
       this.authenticated = false;
+      this.resetSeriesChecks();
     } finally {
       this.probeController = null;
       this.emit();
@@ -238,6 +263,14 @@ class DesktopDownloads {
       throw new Error("Connect and sign in to start a download.");
 
     const scope = this.profile.scope;
+    const entries = this.queueEntries(scope, items);
+    if (!entries.length) return;
+    this.store.writeMany(scope, entries);
+    this.emit();
+    this.pump();
+  }
+
+  queueEntries(scope, items) {
     const known = new Set(this.store.list(scope).map((entry) => entry.itemId));
     const entries = [];
     for (const item of items) {
@@ -262,10 +295,187 @@ class DesktopDownloads {
         pending: [],
       });
     }
-    if (entries.length === 0) return;
-    this.store.writeMany(scope, entries);
+    return entries;
+  }
+
+  seriesFollows(scope) {
+    return this.store.get("series-follows:" + scope, []);
+  }
+
+  resetSeriesChecks() {
+    this.seriesController.abort();
+    this.seriesController = new AbortController();
+    this.nextSeriesCheck = 0;
+  }
+
+  async catalogChildren(libraryId, parentId, signal) {
+    const pageSize = 100;
+    const children = [];
+    for (let page = 1; ; page += 1) {
+      const params = new URLSearchParams({
+        libraryId,
+        parentId,
+        page: String(page),
+        pageSize: String(pageSize),
+        view: "card",
+      });
+      const result = await this.json(
+        "/api/catalog/items?" + params,
+        AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+      );
+      if (!Array.isArray(result.items))
+        throw new Error("Invalid catalog page.");
+      children.push(...result.items);
+      if (
+        !result.items.length ||
+        (result.total == null
+          ? result.items.length < pageSize
+          : children.length >= result.total)
+      ) {
+        return children;
+      }
+    }
+  }
+
+  async seriesEpisodes(follow, signal) {
+    const children = await this.catalogChildren(
+      follow.libraryId,
+      follow.id,
+      signal,
+    );
+    const episodes = children.filter((child) => child.type === "episode");
+    for (const season of children.filter((child) => child.type === "season")) {
+      const items = await this.catalogChildren(
+        follow.libraryId,
+        season.id,
+        signal,
+      );
+      episodes.push(...items.filter((item) => item.type === "episode"));
+    }
+    return episodes.map((episode) => ({
+      Id: episode.id,
+      Type: "Episode",
+      Name: episode.metadata?.title ?? episode.name,
+      SeriesId: follow.id,
+      SeriesName: follow.title,
+      ParentIndexNumber: episode.seasonNumber,
+      IndexNumber: episode.episodeNumber,
+      Overview: episode.metadata?.overview ?? episode.metadata?.description,
+      ProductionYear: Number(episode.metadata?.year) || null,
+      UserData: {
+        PlaybackPositionTicks:
+          Number(episode.userState?.positionSeconds) * 10_000_000,
+      },
+    }));
+  }
+
+  saveSeriesEpisodes(scope, follow, episodes, isNew, signal) {
+    signal.throwIfAborted();
+    if (
+      this.stopped ||
+      this.offline ||
+      !this.authenticated ||
+      this.profile?.scope !== scope
+    )
+      throw new Error("Connect and sign in to start a download.");
+    const follows = this.seriesFollows(scope);
+    const current = follows.find(({ id }) => id === follow.id);
+    if (isNew ? Boolean(current) : current?.generation !== follow.generation)
+      return;
+
+    const seen = new Set(current?.seen);
+    const newEpisodes = episodes.filter(({ Id }) => !seen.has(Id));
+    if (!isNew && !newEpisodes.length) return;
+    const entries = this.queueEntries(scope, newEpisodes);
+    for (const { Id } of newEpisodes) seen.add(Id);
+    const next = { ...follow, seen: [...seen] };
+    this.store.writeMany(scope, entries, {
+      key: "series-follows:" + scope,
+      value: isNew
+        ? [...follows, next]
+        : follows.map((entry) => (entry.id === follow.id ? next : entry)),
+    });
     this.emit();
     this.pump();
+  }
+
+  async followSeries(id, enabled) {
+    if (
+      typeof id !== "string" ||
+      !id ||
+      id.length > 200 ||
+      typeof enabled !== "boolean"
+    )
+      throw new Error("Invalid series.");
+    if (enabled && !this.authenticated) await this.probe();
+    const scope = this.profile?.scope;
+    if (this.stopped || !scope)
+      throw new Error("Sign in to manage series downloads.");
+
+    const follows = this.seriesFollows(scope);
+    if (!enabled) {
+      this.store.set(
+        "series-follows:" + scope,
+        follows.filter((entry) => entry.id !== id),
+      );
+      this.emit();
+      return;
+    }
+
+    if (!this.authenticated || this.offline)
+      throw new Error("Connect and sign in to start a download.");
+    if (follows.some((entry) => entry.id === id)) return;
+
+    const signal = AbortSignal.any([
+      this.seriesController.signal,
+      AbortSignal.timeout(120_000),
+    ]);
+    const item = await this.json(
+      "/api/catalog/items/" + encodeURIComponent(id),
+      signal,
+    );
+    if (item.id !== id || item.type !== "series" || !item.libraryId)
+      throw new Error("This title is not a series.");
+    const follow = {
+      id,
+      title: text(item.metadata?.title ?? item.name) || "Untitled",
+      libraryId: item.libraryId,
+      generation: randomUUID(),
+    };
+    const episodes = await this.seriesEpisodes(follow, signal);
+    this.saveSeriesEpisodes(scope, follow, episodes, true, signal);
+  }
+
+  async refreshSeries() {
+    if (
+      this.refreshingSeries ||
+      this.stopped ||
+      this.offline ||
+      !this.authenticated ||
+      !this.profile ||
+      this.nextSeriesCheck > Date.now()
+    )
+      return;
+    const scope = this.profile.scope;
+    const follows = this.seriesFollows(scope);
+    if (!follows.length) return;
+
+    this.nextSeriesCheck = Date.now() + seriesCheckInterval;
+    this.refreshingSeries = true;
+    const signal = this.seriesController.signal;
+    try {
+      for (const follow of follows) {
+        if (signal.aborted) break;
+        try {
+          const episodes = await this.seriesEpisodes(follow, signal);
+          this.saveSeriesEpisodes(scope, follow, episodes, false, signal);
+        } catch {
+          // Retry on the next check without losing the series or queueing partial results.
+        }
+      }
+    } finally {
+      this.refreshingSeries = false;
+    }
   }
 
   async action(id, action) {
@@ -325,6 +535,7 @@ class DesktopDownloads {
       this.probeController?.abort();
       this.running?.controller.abort();
       this.syncController?.abort();
+      this.resetSeriesChecks();
     }
     this.emit();
     if (!this.offline) await this.probe();
@@ -360,6 +571,7 @@ class DesktopDownloads {
     this.running?.controller.abort();
     this.probeController?.abort();
     this.syncController?.abort();
+    this.resetSeriesChecks();
   }
 
   pump() {
