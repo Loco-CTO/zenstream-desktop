@@ -241,6 +241,16 @@ async function openWindow(address, development) {
     minHeight: 560,
     backgroundColor: "#080808",
     autoHideMenuBar: true,
+    titleBarStyle: "hidden",
+    ...(process.platform === "darwin"
+      ? { trafficLightPosition: { x: 18, y: 24 } }
+      : {
+          titleBarOverlay: {
+            color: "#00000000",
+            symbolColor: "#d4d4d8",
+            height: 64,
+          },
+        }),
     webPreferences: {
       ...(partition && { partition }),
       nodeIntegration: false,

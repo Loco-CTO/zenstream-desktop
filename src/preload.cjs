@@ -1,5 +1,13 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
+window.addEventListener(
+  "DOMContentLoaded",
+  () => {
+    document.documentElement.dataset.zenstreamWindow = process.platform;
+  },
+  { once: true },
+);
+
 contextBridge.exposeInMainWorld("zenstreamDesktop", {
   serverAddress: () => ipcRenderer.invoke("server:address"),
   connectServer: (address) => ipcRenderer.invoke("server:connect", address),
