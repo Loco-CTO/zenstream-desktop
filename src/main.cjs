@@ -23,6 +23,7 @@ const { DesktopDownloads } = require("./downloads.cjs");
 const { DownloadStore } = require("./store.cjs");
 const { createTaskbarPlayback } = require("./taskbar-playback.cjs");
 const { installPictureInPicture } = require("./picture-in-picture.cjs");
+const { createAppScaling } = require("./app-scaling.cjs");
 const {
   checkServerAddress,
   readServerAddress,
@@ -45,6 +46,7 @@ protocol.registerSchemesAsPrivileged([
 let window;
 let windowIcon;
 let taskbarPlayback;
+let appScaling;
 let web;
 let gateway;
 let service;
@@ -169,6 +171,14 @@ function installBridge() {
       taskbarPlayback?.(state);
     });
   }
+  ipcMain.handle("app-scale:get", (event) => {
+    verify(event);
+    return appScaling.snapshot();
+  });
+  ipcMain.handle("app-scale:set", (event, percentage) => {
+    verify(event);
+    appScaling.set(window.webContents, percentage);
+  });
   ipcMain.handle("server:address", (event) => {
     verify(event);
     return upstream?.href ?? null;
@@ -204,6 +214,7 @@ async function launch() {
   const profileDirectory = app.getPath("userData");
   await mkdir(profileDirectory, { recursive: true });
   addressFile = join(profileDirectory, "server-address");
+  appScaling = createAppScaling(join(profileDirectory, "app-scale"));
   store = new DownloadStore(join(profileDirectory, "offline"));
   const saved = await readServerAddress(addressFile);
   const developmentAddress = process.env.ZENSTREAM_ORCHESTRATOR_URL;
@@ -300,6 +311,7 @@ async function openWindow(address, development) {
   activeWindowKey = key;
   const contentsId = current.webContents.id;
   installPictureInPicture(current, gateway.origin);
+  appScaling.attach(current.webContents);
   const syncFullscreen = () => {
     current.webContents.send("window:fullscreen", current.isFullScreen());
   };

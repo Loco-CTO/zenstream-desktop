@@ -34,6 +34,15 @@ contextBridge.exposeInMainWorld("zenstreamDesktop", {
   settings: (quality) => ipcRenderer.invoke("downloads:settings", quality),
   offline: (enabled) => ipcRenderer.invoke("downloads:offline", enabled),
   lock: () => ipcRenderer.invoke("downloads:lock"),
+  appScaling: {
+    get: () => ipcRenderer.invoke("app-scale:get"),
+    set: (percentage) => ipcRenderer.invoke("app-scale:set", percentage),
+    onChange: (listener) => {
+      const wrapped = (_event, state) => listener(state);
+      ipcRenderer.on("app-scale:changed", wrapped);
+      return () => ipcRenderer.removeListener("app-scale:changed", wrapped);
+    },
+  },
   ...(process.platform !== "linux" && {
     movePictureInPicture: (start, x, y) =>
       ipcRenderer.send("pip:move", start, x, y),
