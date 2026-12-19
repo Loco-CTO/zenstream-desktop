@@ -4,11 +4,15 @@ on:
     branches: [main]
   pull_request:
   repository_dispatch:
-    types: [web-published]
+    types: [web-published, web-verify]
   schedule:
     - cron: "23 * * * *"
   workflow_dispatch:
     inputs:
+      verify_only:
+        description: Build and verify the installer against Web main without drafting a release
+        type: boolean
+        default: false
       web_tag:
         description: Published Web tag (defaults to latest stable)
         type: string
@@ -30,6 +34,8 @@ jobs:
       - id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
+          BOOTSTRAP_WEB_SHA: ${{ vars.BOOTSTRAP_WEB_SHA }}
+          VERIFY_ONLY: ${{ inputs.verify_only || github.event.action == 'web-verify' }}
           WEB_TAG: ${{ inputs.web_tag || github.event.client_payload.tag }}
           WEB_SHA: ${{ github.event.client_payload.sha }}
           DESKTOP_VERSION: ${{ inputs.desktop_version }}
@@ -81,15 +87,12 @@ jobs:
         run: |
           if ($env:TARGET_TAG) {
             $env:DESKTOP_VERSION = $env:TARGET_TAG.Substring(1)
-            npm run dist:win
-          } else {
-            npm run dist:win -- --dir
           }
+          npm run dist:win
       - run: npm run smoke
-      - if: matrix.build.target
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: installer-${{ matrix.build.target }}
+          name: installer-${{ matrix.build.target || 'verification' }}
           if-no-files-found: error
           path: |
             zenstream-desktop/dist/*.exe
@@ -108,11 +111,23 @@ jobs:
         build: ${{ fromJSON(needs.resolve.outputs.builds) }}
     concurrency: draft-${{ matrix.build.target }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          name: installer-${{ matrix.build.target }}
+          name: installer-${{ matrix.build.target || 'verification' }}
           path: files
-      - env:
+      - name: Verify installer and update assets
+        env:
+          WEB_SHA: ${{ matrix.build.sha }}
+        run: |
+          set -euo pipefail
+          cd files
+          jq -e '.webSha == env.WEB_SHA and .desktopSha == env.GITHUB_SHA' renderer-build.json
+          test -s *.exe
+          test -s *.exe.blockmap
+          checksum=$(openssl dgst -sha512 -binary *.exe | openssl base64 -A)
+          grep -F -- "$checksum" *.yml
+      - if: matrix.build.target != ''
+        env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ matrix.build.target }}

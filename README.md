@@ -54,6 +54,8 @@ AGPL-3.0-or-later.
 
 Install dependencies in both sibling checkouts on Windows x64. Run npm test, npm run dist:win and npm run smoke here. Packaging verifies Web against origin/main and compiles the renderer from scratch. For local paired branch tests set ZENSTREAM_WEB_SHA to the intended full Web commit. Both checkouts must be clean. Settings shows both revisions.
 
+For initial setup only, BOOTSTRAP_WEB_SHA can pin a compatible Web commit until main includes the Desktop bridge. It has no effect on release builds. Use the verify_only workflow input or a web-verify dispatch to exercise installer packaging and asset checks without drafting a release.
+
 After both integrations land on main, the Desktop workflow tests Web main on pushes and pull requests. Published Web tags trigger matching Desktop drafts via repository dispatch or the hourly check for the latest stable and newer preview. For immediate dispatch configure DESKTOP_DISPATCH_TOKEN on Web with contents write access scoped to Desktop. The poll skips releases predating Desktop support. For host patches use workflow_dispatch with the published Web tag and a new same-line Desktop version. Reserve a distinct version for each release. Review the installer, manifest and channels before publishing a draft. Existing installs receive Web changes through a Desktop update.
 
 Development builds without ZENSTREAM_WINDOWS_PUBLISHER are for local testing

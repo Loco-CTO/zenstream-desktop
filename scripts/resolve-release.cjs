@@ -35,6 +35,12 @@ function select(releases, existing, tag, version) {
     .filter((r) => !existing.some((e) => e.tag_name === r.target));
 }
 
+function hasRenderer(sha) {
+  return api(web + "/contents/lib?ref=" + sha).some(
+    (f) => f.name === "desktop-downloads.ts",
+  );
+}
+
 if (require.main === module) {
   const {
     GITHUB_EVENT_NAME: event,
@@ -44,10 +50,23 @@ if (require.main === module) {
     DESKTOP_VERSION,
   } = process.env;
   let builds;
-  if (["push", "pull_request"].includes(event)) {
+  if (
+    ["push", "pull_request"].includes(event) ||
+    process.env.VERIFY_ONLY === "true"
+  ) {
+    let sha = api(web + "/commits/main").sha;
+    if (!hasRenderer(sha) && process.env.BOOTSTRAP_WEB_SHA) {
+      sha = process.env.BOOTSTRAP_WEB_SHA;
+      if (!/^[0-9a-f]{40}$/.test(sha) || !hasRenderer(sha))
+        throw Error("Invalid bootstrap Web revision");
+      console.log(
+        "Web main predates Desktop support. Using verified bootstrap commit",
+        sha,
+      );
+    }
     builds = [
       {
-        sha: api(web + "/commits/main").sha,
+        sha,
         target: "",
         tag: "",
         preview: false,
@@ -67,13 +86,13 @@ if (require.main === module) {
       (build) => {
         const sha = api(web + "/commits/" + build.tag).sha;
         if (WEB_SHA && sha !== WEB_SHA) throw Error("Published tag moved");
-        if (
-          event === "schedule" &&
-          !api(web + "/contents/lib?ref=" + sha).some(
-            (f) => f.name === "desktop-downloads.ts",
-          )
-        )
+        if (!hasRenderer(sha)) {
+          console.log(
+            "Skipping Web release without Desktop support",
+            build.tag,
+          );
           return [];
+        }
         return [{ ...build, sha }];
       },
     );
