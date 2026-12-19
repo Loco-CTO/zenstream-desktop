@@ -166,7 +166,25 @@ class DesktopDownloads {
     this.emit();
   }
 
+  async moveDownloads(folder) {
+    if (this.moving || this.stopped || !isAbsolute(folder))
+      throw Error("Cannot move downloads");
+    this.moving = true;
+    try {
+      this.emit();
+      const jobs = [this.running, this.preparing].filter(Boolean);
+      for (const job of jobs) job.controller.abort();
+      await Promise.all(jobs.map((job) => job.promise));
+      return await require("./download-folder.cjs").relocate(this, folder);
+    } finally {
+      this.moving = false;
+      this.emit();
+      this.pump();
+    }
+  }
+
   setDownloadFolder(folder) {
+    if (this.moving) throw Error("Moving downloads");
     if (!isAbsolute(folder) || !statSync(folder).isDirectory())
       throw new Error("Choose an existing download folder.");
     accessSync(folder, constants.W_OK);
@@ -202,6 +220,7 @@ class DesktopDownloads {
       authenticated: this.authenticated,
       quality: this.quality,
       storage: {
+        moving: !!this.moving,
         ...this.preferences,
         usedBytes: this.usedBytes(),
         freeBytes: available(
@@ -626,6 +645,7 @@ class DesktopDownloads {
   }
 
   async action(id, action) {
+    if (this.moving && action === "remove") throw Error("Moving downloads");
     const scope = this.profile?.scope;
     const entry = scope && this.store.find(scope, id);
     if (!entry) return;
@@ -741,6 +761,7 @@ class DesktopDownloads {
   }
 
   pump() {
+    if (this.moving) return;
     if (this.stopped || this.offline || !this.authenticated || !this.profile)
       return;
 
@@ -1299,6 +1320,11 @@ class DesktopDownloads {
     const target = join(this.store.folder(id, entry.root), file);
     const scope = this.profile?.scope;
     const data = await stat(target).catch(() => null);
+    if (
+      this.profile?.scope === scope &&
+      this.store.find(scope, id)?.root !== entry.root
+    )
+      return this.local(request);
     if (!data?.isFile() || (file === "media" && data.size !== entry.total)) {
       // Offer Retry for a missing or truncated download, but leave a disconnected drive alone.
       if (

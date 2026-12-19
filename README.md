@@ -21,7 +21,7 @@ Discord Rich Presence is optional. Enter a public Discord application ID in Sett
 
 Use Change server to add, rename, switch or forget saved addresses. Forgetting a shortcut preserves its downloads and session. Sign out separately on that server to remove account access.
 
-Downloads settings control the folder for new transfers, a device-wide storage limit and the number of unwatched episodes to fetch for followed series. The defaults keep all episodes and follow future releases. Changing these preferences does not move or delete saved files. When a file is missing or incomplete on a connected drive, try playback and then use Retry in Transfers.
+Downloads settings control the folder for new transfers, a device-wide storage limit and the number of unwatched episodes to fetch for followed series. The defaults keep all episodes and follow future releases. When changing folders, choose whether to move existing files for all accounts and servers or keep them in place. Moving pauses transfers and requires enough free space for a copy. When a file is missing or incomplete on a connected drive, try playback and then use Retry in Transfers.
 
 ## Quick start
 

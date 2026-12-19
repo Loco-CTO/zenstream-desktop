@@ -23,7 +23,7 @@ contextBridge.exposeInMainWorld("zenstreamDesktop", {
     ipcRenderer.invoke("server:connect", address, name),
   preferences: (patch) => ipcRenderer.invoke("downloads:preferences", patch),
   storage: (patch) => ipcRenderer.invoke("downloads:storage", patch),
-  folder: () => ipcRenderer.invoke("downloads:folder"),
+  folder: (locale) => ipcRenderer.invoke("downloads:folder", locale),
   snapshot: () => ipcRenderer.invoke("downloads:snapshot"),
   enqueue: (item) => ipcRenderer.invoke("downloads:enqueue", item),
   followSeries: (id, enabled) =>

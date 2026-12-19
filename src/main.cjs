@@ -59,6 +59,8 @@ let upstream;
 let store;
 let addressFile;
 let switching = false;
+let folderPending = false,
+  quitAfterMove = false;
 let activeWindowKey;
 const mediaSessions = new WeakSet();
 const disconnectedSnapshot = {
@@ -136,13 +138,20 @@ function installBridge() {
   const methods = {
     preferences: (patch) => background.preferences(patch),
     storage: (patch) => service?.updateStorage(patch),
-    folder: async () => {
-      const owner = service;
-      const result = await dialog.showOpenDialog(window, {
-        properties: ["openDirectory", "createDirectory"],
-      });
-      if (owner && owner === service && !result.canceled && result.filePaths[0])
-        owner.setDownloadFolder(result.filePaths[0]);
+    folder: async (locale) => {
+      if (!service || switching || folderPending) return;
+      folderPending = true;
+      try {
+        await require("./download-folder.cjs").chooseFolder(
+          service,
+          dialog,
+          window,
+          locale,
+        );
+      } finally {
+        folderPending = false;
+        if (quitAfterMove) app.quit();
+      }
     },
     snapshot: () => service?.snapshot() ?? disconnectedSnapshot,
     enqueue: (item) => service?.enqueue(item),
@@ -217,7 +226,8 @@ function installBridge() {
   ipcMain.handle("server:connect", async (event, value, name) => {
     if (verify(event).pathname !== "/connect")
       return { error: "Open the server setup screen first." };
-    if (switching) return { error: "ZenStream is already connecting." };
+    if (switching || folderPending)
+      return { error: "ZenStream is already connecting." };
     switching = true;
     try {
       const address = await resolveServerAddress(addressFile, value);
@@ -342,7 +352,14 @@ async function openWindow(address) {
   background.playback(null);
   background.transfers([]);
   window = current;
-  current.on("close", background.onClose);
+  current.on("close", (event) => {
+    if (service?.moving && !background.preferences().background) {
+      event.preventDefault();
+      quitAfterMove = true;
+      return;
+    }
+    background.onClose(event);
+  });
   current.webContents.on("render-process-gone", () => {
     if (current === window) background.playback(null);
   });
@@ -449,7 +466,12 @@ else {
     });
 }
 app.on("window-all-closed", () => app.quit());
-app.on("before-quit", () => {
+app.on("before-quit", (event) => {
+  if (service?.moving) {
+    event.preventDefault();
+    quitAfterMove = true;
+    return;
+  }
   background?.dispose();
   service?.stop();
   web?.kill();

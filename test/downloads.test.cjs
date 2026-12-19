@@ -75,6 +75,9 @@ test("downloads resume from disk and play with subtitles after restarting offlin
   });
   await until(() => desktop.snapshot().entries[0]?.received >= 2 * 48 * 1024);
   const id = desktop.snapshot().entries[0].id;
+  const moved = await mkdtemp(join(settings.directory, "relocated-"));
+  await desktop.moveDownloads(moved);
+  assert.equal(desktop.snapshot().storage.folder, moved);
   await desktop.action(id, "pause");
   assert.equal(desktop.snapshot().entries[0].status, "paused");
   await desktop.action(id, "retry");
