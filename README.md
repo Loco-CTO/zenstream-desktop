@@ -1,73 +1,116 @@
-# ZenStream Desktop
+<div align="center">
+  <a href="./assets/icon.png">
+    <img src="./assets/icon.png" alt="ZenStream Desktop" width="120" height="120">
+  </a>
+  <h1 align="center">ZenStream Desktop</h1>
+  <p align="center">
+    A Windows client for <a href="https://github.com/Loco-CTO/zenstream">ZenStream</a> with offline playback and native media controls.
+    <br />
+    <br />
+    <a href="https://github.com/Loco-CTO/zenstream-desktop/issues">Submit Issues</a>
+    ·
+    <a href="https://github.com/Loco-CTO/zenstream-desktop/releases">Releases</a>
+  </p>
+</div>
 
-ZenStream Web in Electron, with an offline library and downloads from ZenStream Orchestrator.
+<div align="center">
+
+[![GitHub Forks](https://img.shields.io/github/forks/Loco-CTO/zenstream-desktop.svg?style=for-the-badge)](https://github.com/Loco-CTO/zenstream-desktop)
+[![GitHub Stars](https://img.shields.io/github/stars/Loco-CTO/zenstream-desktop.svg?style=for-the-badge)](https://github.com/Loco-CTO/zenstream-desktop)
+[![License](https://img.shields.io/github/license/Loco-CTO/zenstream-desktop.svg?style=for-the-badge)](https://github.com/Loco-CTO/zenstream-desktop/blob/main/LICENSE)
+[![Github Watchers](https://img.shields.io/github/watchers/Loco-CTO/zenstream-desktop.svg?style=for-the-badge)](https://github.com/Loco-CTO/zenstream-desktop)
+
+</div>
 
 ## How it fits together
 
-The Electron host loads the companion ZenStream Web build through a loopback gateway. The Web checkout needs the companion Desktop integration. Orchestrator supplies the prepared assets and resolves account progress. Desktop owns the local SQLite catalog, media, subtitles, resumable transfers and offline playback.
+ZenStream Desktop runs the [Web client](https://github.com/Loco-CTO/zenstream) in Electron. It adds a floating picture-in-picture window, offline playback, Windows media controls and optional background operation.
+
+- [Orchestrator](https://github.com/Loco-CTO/zenstream-orchestrator) serves your library, prepares downloads and synchronizes playback progress.
+- [Web](https://github.com/Loco-CTO/zenstream) owns the shared interface, video and music players, keyboard shortcuts and settings. The Windows installer bundles a specific Web revision.
+- [Mobile](https://github.com/Loco-CTO/zenstream-mobile) is the Android client for the same server.
 
 ## Configuration
 
-- Desktop asks for the Orchestrator address on first launch. **Change server** reopens that screen from sign-in or the profile menu.
-- `ZENSTREAM_ORCHESTRATOR_URL` can preconfigure the address for development. A choice saved in the app takes precedence.
-- `ZENSTREAM_WEB_DIR` points to the companion Web checkout with its dependencies installed, or a directory containing its Next.js standalone build.
-- `ZENSTREAM_DESKTOP_USER_DATA` optionally isolates a development profile.
+Enter your Orchestrator address the first time you open Desktop. Choose **Change server** on the sign-in screen or in the profile menu to add, rename, switch or forget an address. Forgetting a shortcut keeps the session and downloads. Sign out separately to end that session.
 
-### Desktop preferences
+| Setting                   | Behavior                                                                                                                                                                                  |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Settings → Desktop**    | Enable background operation to keep playback running in the Windows tray after closing the window. Choose **Quit** from the tray to stop Desktop. Background operation is off by default. |
+| **Discord Rich Presence** | Enter a public Discord application ID and opt in to share the current title and activity with the local Discord client. This applies across servers. Pausing or stopping clears presence. |
+| **Download settings**     | Choose a folder, a device-wide storage limit and how many unwatched episodes to fetch for followed series. By default, Desktop keeps all episodes and follows future releases.            |
 
-Open Settings → Desktop to keep ZenStream running in the Windows tray when you close the window. Choose Quit from the tray to stop the app. Background operation is off by default.
+### Development environment
 
-Discord Rich Presence is optional. Enter a public Discord application ID in Settings → Desktop and turn sharing on. The ID is saved when you enable sharing. A deployment can supply a default with `ZENSTREAM_DISCORD_CLIENT_ID`. No client secret is required. The local Discord desktop client receives the current title and activity type across servers during playback. Pausing or stopping disconnects presence.
-
-Use Change server to add, rename, switch or forget saved addresses. Forgetting a shortcut preserves its downloads and session. Sign out separately on that server to remove account access.
-
-Downloads settings control the folder for new transfers, a device-wide storage limit and the number of unwatched episodes to fetch for followed series. The defaults keep all episodes and follow future releases. When changing folders, choose whether to move existing files for all accounts and servers or keep them in place. Moving pauses transfers and requires enough free space for a copy. When a file is missing or incomplete on a connected drive, try playback and then use Retry in Transfers.
+| Variable                      | Purpose                                                                                                                |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `ZENSTREAM_ORCHESTRATOR_URL`  | Preconfigure a server address. A saved choice takes precedence.                                                        |
+| `ZENSTREAM_WEB_DIR`           | Select a Web checkout for development or packaging. During development you can also supply a standalone Web directory. |
+| `ZENSTREAM_DESKTOP_USER_DATA` | Use an isolated profile for testing without changing your usual sessions and downloads.                                |
+| `ZENSTREAM_DISCORD_CLIENT_ID` | Supply a default public Discord application ID. Sharing still requires opt-in.                                         |
 
 ## Quick start
 
-Install the companion Web checkout’s dependencies with `pnpm install`. With sibling directories named `zenstream` and `zenstream-desktop`, run `npm ci` followed by `npm start` here. Enter your Orchestrator address, select **Connect**, then sign in. Open a title and select **Download** to save it.
+1. Start [ZenStream Orchestrator](https://github.com/Loco-CTO/zenstream-orchestrator#quick-start) or get the address of an existing server.
+2. When a Windows x64 installer is available, download it from [Desktop releases](https://github.com/Loco-CTO/zenstream-desktop/releases). For an unreleased build, follow the source setup below.
+3. Open Desktop, enter the server address, select **Connect** and sign in.
+4. Play a video or music track. Press **Shift + ?** with the player focused to see the available shortcuts.
+5. To watch offline, select **Download** on a title and wait for it to appear in **Downloads → Saved**.
 
 ## Deployment
 
-Development reads the sibling Web checkout directly with hot reload. Set `ZENSTREAM_WEB_DIR` to select a different checkout. Installed builds always load their bundled Web files.
+The Windows app includes the Web renderer. Users only need the installer and access to an Orchestrator server for online features.
+
+### Run from source
+
+Use Windows x64, Node.js 24, npm and the pnpm version declared in Web's `package.json`. Keep the two checkouts side by side. Run the following from their parent directory in PowerShell.
+
+```powershell
+git clone https://github.com/Loco-CTO/zenstream.git
+git clone https://github.com/Loco-CTO/zenstream-desktop.git
+Set-Location zenstream
+pnpm install --frozen-lockfile
+Set-Location ../zenstream-desktop
+npm ci
+npm start
+```
+
+Desktop starts the sibling Web development server with hot reload. Use a Web revision containing `lib/desktop-downloads.ts`. While [the initial integration](https://github.com/Loco-CTO/zenstream/pull/301) is pending, clone Web with `--branch feat-shared-web-renderer`.
 
 ## Development checks
 
-Run `npm test` to exercise resumable downloads, local byte-range playback, subtitle delivery, restart and checkpoint sync against a loopback fixture.
+Run these in the Desktop checkout after installing both projects' dependencies.
+
+| Command            | What it checks                                                                                |
+| ------------------ | --------------------------------------------------------------------------------------------- |
+| `npm test`         | Downloads, offline playback, server switching, native controls, updates and release selection |
+| `npm run dist:win` | Compiles a clean Web revision and builds the Windows x64 installer in `dist/`                 |
+| `npm run smoke`    | Launches the unpacked app with an isolated profile and verifies both bundled revisions        |
+
+For faster local packaging, use `npm run dist:win -- --dir` before the smoke test. Packaging checks Web against `origin/main` by default. To test paired branches, set `$env:ZENSTREAM_WEB_SHA = git -C ../zenstream rev-parse HEAD` in the current PowerShell session. Both checkouts must be clean.
 
 ## Developer documentation
 
-The main process owns authenticated offline requests and the local media protocol. The preload exposes only the Downloads commands and state. The renderer uses the companion Web checkout's UI, including its navigation and media detail pages.
+- [Contributing](CONTRIBUTING.md) covers reports, validation and cross-repository changes.
+- [Architecture](docs/architecture.md) explains the Web renderer, Electron bridge and offline storage.
+- [Windows releases](docs/releases.md) covers packaging, signing and update verification.
+- [Issue and PR triage](docs/triage.md) lists labels and the metadata sync process.
 
 ## Troubleshooting
 
-Check that Orchestrator supports the `offline-v1` contract and can encode the selected portable video or audio format. Open **Downloads → Transfers** to recover or cancel a failed download.
+| Symptom                             | What to check                                                                                                                                                     |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Cannot connect                      | Verify the Orchestrator address and use **Change server** to check the saved destination.                                                                         |
+| Download unavailable or interrupted | Confirm the server supports `offline-v1` and can encode the selected media. Reconnect the drive if needed, then choose **Retry** under **Downloads → Transfers**. |
+| Moving the download folder          | Choose whether to move existing files for all accounts and servers or keep them in place. A move pauses transfers and needs enough free space for a copy.         |
+| A Web change is missing             | Check **Settings → Versions** for the packaged revisions. Installed apps receive Web changes through a Desktop update.                                            |
 
 ## Releases
 
-Desktop uses the ZenStream Orchestrator compatibility line. The initial package targets 1.12.
+[Desktop releases](https://github.com/Loco-CTO/zenstream-desktop/releases) follow the Web and Orchestrator compatibility line. The first public Windows release is planned for **v1.13.0**. Earlier Desktop builds were for testing.
+
+The [Desktop workflow](.github/workflows/desktop.yml) prepares a draft from a compatible published Web tag. Maintainers review the assets before publication. See [Windows releases](docs/releases.md) for details.
 
 ## License
 
-AGPL-3.0-or-later.
-## Windows installer and updates
-
-Install dependencies in both sibling checkouts on Windows x64. Run npm test, npm run dist:win and npm run smoke here. Packaging verifies Web against origin/main and compiles the renderer from scratch. For local paired branch tests set ZENSTREAM_WEB_SHA to the intended full Web commit. Both checkouts must be clean. Settings shows both revisions.
-
-For initial setup only, BOOTSTRAP_WEB_SHA can pin a compatible Web commit until main includes the Desktop bridge. It has no effect on release builds. Use the verify_only workflow input or a web-verify dispatch to exercise installer packaging and asset checks without drafting a release.
-
-After both integrations land on main, the Desktop workflow tests Web main on pushes and pull requests. Published Web tags trigger matching Desktop drafts via repository dispatch or the hourly check for the latest stable and newer preview. For immediate dispatch configure DESKTOP_DISPATCH_TOKEN on Web with contents write access scoped to Desktop. The poll skips releases predating Desktop support. For host patches use workflow_dispatch with the published Web tag and a new same-line Desktop version. Reserve a distinct version for each release. Review the installer, manifest and channels before publishing a draft. Existing installs receive Web changes through a Desktop update.
-
-Development builds without ZENSTREAM_WINDOWS_PUBLISHER are for local testing
-and skip online update checks. For a release set ZENSTREAM_WINDOWS_PUBLISHER
-to the signing certificate subject common name and provide electron-builder
-signing credentials (WIN_CSC_LINK and WIN_CSC_KEY_PASSWORD) through a secret
-store. This enables mandatory signing. Verify both the Setup executable and
-installed ZenStream.exe with Get-AuthenticodeSignature before distribution.
-Confirm the expected publisherName in resources/app-update.yml.
-
-Stable updates use the public latest release assets. Keep the installer, blockmap and latest.yml together and mark RC releases as prereleases. Installed
-release builds check on launch and every six hours. Only newer stable patches
-on the same major.minor line download. Electron-updater validates the checksum
-and Windows publisher and installs on application quit. Changing compatibility
-lines requires explicitly installing the newer installer.
+Distributed under the [GNU Affero General Public License v3.0 or later](LICENSE).

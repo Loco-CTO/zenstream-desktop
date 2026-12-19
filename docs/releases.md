@@ -1,0 +1,20 @@
+# Windows releases
+
+## Select the Web revision
+
+The [Desktop workflow](../.github/workflows/desktop.yml) runs against Web main on pushes and pull requests. During initial integration, the Desktop repository variable `BOOTSTRAP_WEB_SHA` supplies a compatible commit only while main lacks the Desktop bridge. Release builds always resolve published tags.
+
+The [release resolver](../scripts/resolve-release.cjs) checks the newest stable Web release and any newer preview hourly. Web can also send a `web-published` event when its optional `DESKTOP_DISPATCH_TOKEN` secret has contents write access scoped to Desktop. Tags without Desktop support and existing Desktop drafts or releases are skipped.
+
+## Prepare and review
+
+1. For a rehearsal, run **Desktop** with `verify_only` enabled or dispatch `web-verify`. This builds the installer and checks its assets without creating a release.
+2. For a host-only patch, choose a published `web_tag` and supply a distinct `desktop_version` without the leading v. Keep the same major, minor and release channel. The default Web tag for manual runs is the latest stable release.
+3. Compare both commits in `renderer-build.json` with the intended Web and Desktop revisions. Verify the installer, blockmap and update metadata belong to the same build. The verification job checks the installer SHA-512 digest.
+4. Review the draft and release notes. Link companion changes and describe upgrade requirements. Mark RC builds as prereleases. Publish only after checking the intended channel.
+
+## Signing and updates
+
+Set the Desktop variable `ZENSTREAM_WINDOWS_PUBLISHER` to the signing certificate subject common name. Store `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD` as Actions secrets. Configuring the publisher requires signing. Verify the Setup executable and installed ZenStream.exe with PowerShell's `Get-AuthenticodeSignature` and confirm `publisherName` in `resources/app-update.yml`.
+
+Unsigned development builds skip online update checks. [Signed stable builds](../src/updates.cjs) check on launch and every six hours. Keep the installer, blockmap and `latest.yml` together in the latest public stable release. The updater accepts newer stable patches on the same major and minor line, checks the publisher and checksum, and installs on quit. To change compatibility lines, install the newer Windows release explicitly.

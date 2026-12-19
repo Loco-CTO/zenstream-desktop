@@ -1,0 +1,31 @@
+name: Question
+description: Ask about setup, usage, or implementation.
+labels:
+ - question
+ - "status: needs-triage"
+body:
+ - type: markdown
+   attributes:
+    value:
+     Report an issue with the ZenStream Desktop client for Windows. Search existing issues first. If you are unsure
+     which component owns a problem, submit your best guess and include the affected client and server
+     versions. Remove tokens, passwords, private media paths, and personal conversation content from
+     logs and attachments.
+ - type: textarea
+   id: question
+   attributes:
+    label: Your question
+   validations:
+    required: true
+ - type: textarea
+   id: environment
+   attributes:
+    label: Versions and environment
+    description:
+     Include Windows, Desktop, bundled Web and Orchestrator versions, whether you used an installer or a development build, and whether playback was online or offline. Mention whether the same issue occurs in a browser.
+ - type: textarea
+   id: attempts
+   attributes:
+    label: Documentation and steps already tried
+   validations:
+    required: true
