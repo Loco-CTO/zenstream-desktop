@@ -13,6 +13,16 @@ The Electron host loads the companion ZenStream Web build through a loopback gat
 - `ZENSTREAM_WEB_DIR` points to the companion Web checkout with its dependencies installed, or a directory containing its Next.js standalone build.
 - `ZENSTREAM_DESKTOP_USER_DATA` optionally isolates a development profile.
 
+### Desktop preferences
+
+Open Settings → Desktop to keep ZenStream running in the Windows tray when you close the window. Choose Quit from the tray to stop the app. Background operation is off by default.
+
+Discord Rich Presence is optional. Enter a public Discord application ID in Settings → Desktop and turn sharing on. The ID is saved when you enable sharing. A deployment can supply a default with `ZENSTREAM_DISCORD_CLIENT_ID`. No client secret is required. The local Discord desktop client receives the current title and activity type across servers during playback. Pausing or stopping disconnects presence.
+
+Use Change server to add, rename, switch or forget saved addresses. Forgetting a shortcut preserves its downloads and session. Sign out separately on that server to remove account access.
+
+Downloads settings control the folder for new transfers, a device-wide storage limit and the number of unwatched episodes to fetch for followed series. The defaults keep all episodes and follow future releases. Changing these preferences does not move or delete saved files. When a file is missing or incomplete on a connected drive, try playback and then use Retry in Transfers.
+
 ## Quick start
 
 Install the companion Web checkout’s dependencies with `pnpm install`. Set `ZENSTREAM_WEB_DIR` and run `npm ci` followed by `npm start` here. Enter your Orchestrator address, select **Connect**, then sign in. Open a title and select **Download** to save it.

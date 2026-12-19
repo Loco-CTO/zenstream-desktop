@@ -17,7 +17,13 @@ ipcRenderer.on("window:fullscreen", (_event, fullscreen) => {
 
 contextBridge.exposeInMainWorld("zenstreamDesktop", {
   serverAddress: () => ipcRenderer.invoke("server:address"),
-  connectServer: (address) => ipcRenderer.invoke("server:connect", address),
+  serverProfiles: () => ipcRenderer.invoke("server:profiles"),
+  forgetServer: (address) => ipcRenderer.invoke("server:forget", address),
+  connectServer: (address, name) =>
+    ipcRenderer.invoke("server:connect", address, name),
+  preferences: (patch) => ipcRenderer.invoke("downloads:preferences", patch),
+  storage: (patch) => ipcRenderer.invoke("downloads:storage", patch),
+  folder: () => ipcRenderer.invoke("downloads:folder"),
   snapshot: () => ipcRenderer.invoke("downloads:snapshot"),
   enqueue: (item) => ipcRenderer.invoke("downloads:enqueue", item),
   followSeries: (id, enabled) =>

@@ -1297,9 +1297,34 @@ class DesktopDownloads {
     if (!mime || (file !== "artwork" && entry?.status !== "saved"))
       return new Response(null, { status: 404 });
     const target = join(this.store.folder(id, entry.root), file);
+    const scope = this.profile?.scope;
     const data = await stat(target).catch(() => null);
-    if (!data?.isFile() || (file === "media" && data.size !== entry.total))
+    if (!data?.isFile() || (file === "media" && data.size !== entry.total)) {
+      // Offer Retry for a missing or truncated download, but leave a disconnected drive alone.
+      if (
+        file === "media" &&
+        (data ||
+          (await stat(entry.root ?? this.store.directory).catch(() => null)))
+      ) {
+        const current = this.store.find(scope, id);
+        if (
+          !this.stopped &&
+          this.profile?.scope === scope &&
+          current?.status === "saved" &&
+          current.root === entry.root
+        ) {
+          this.store.write(scope, {
+            ...current,
+            status: "failed",
+            received: data?.size ?? 0,
+            error:
+              "The downloaded file is missing or incomplete. Retry to download it again.",
+          });
+          this.emit();
+        }
+      }
       return new Response(null, { status: 404 });
+    }
     const range = byteRange(request.headers.get("range"), data.size);
     if (!range)
       return new Response(null, {

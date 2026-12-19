@@ -112,6 +112,16 @@ test("downloads resume from disk and play with subtitles after restarting offlin
         operation.payload.positionSeconds === 22,
     ),
   );
+  const saved = restored.store.find(restored.profile.scope, id);
+  await rm(join(restored.store.folder(id, saved.root), "media"));
+  assert.equal((await restored.local(new Request(entry.url))).status, 404);
+  assert.equal(restored.snapshot().entries[0].status, "failed");
+  await restored.action(id, "retry");
+  await until(() => restored.snapshot().entries[0].status === "saved");
+  assert.equal(
+    (await restored.local(new Request(entry.url, { method: "HEAD" }))).status,
+    200,
+  );
   await restored.lock();
   assert.equal(restored.snapshot().entries.length, 0);
   assert.equal((await restored.local(new Request(entry.url))).status, 404);

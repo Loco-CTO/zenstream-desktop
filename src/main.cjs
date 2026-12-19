@@ -1,6 +1,8 @@
 const {
   app,
   BrowserWindow,
+  Tray,
+  Menu,
   dialog,
   ipcMain,
   nativeImage,
@@ -25,7 +27,9 @@ const { createTaskbarPlayback } = require("./taskbar-playback.cjs");
 const { installPictureInPicture } = require("./picture-in-picture.cjs");
 const { createAppScaling } = require("./app-scaling.cjs");
 const {
-  checkServerAddress,
+  serverProfiles,
+  forgetServer,
+  resolveServerAddress,
   readServerAddress,
   saveServerAddress,
 } = require("./server-address.cjs");
@@ -43,6 +47,7 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 
+let background;
 let window;
 let windowIcon;
 let taskbarPlayback;
@@ -129,6 +134,16 @@ async function startWeb(directory, orchestrator) {
 
 function installBridge() {
   const methods = {
+    preferences: (patch) => background.preferences(patch),
+    storage: (patch) => service?.updateStorage(patch),
+    folder: async () => {
+      const owner = service;
+      const result = await dialog.showOpenDialog(window, {
+        properties: ["openDirectory", "createDirectory"],
+      });
+      if (owner && owner === service && !result.canceled && result.filePaths[0])
+        owner.setDownloadFolder(result.filePaths[0]);
+    },
     snapshot: () => service?.snapshot() ?? disconnectedSnapshot,
     enqueue: (item) => service?.enqueue(item),
     followSeries: (id, enabled) => service?.followSeries(id, enabled),
@@ -169,6 +184,7 @@ function installBridge() {
     ipcMain.handle("playback:update", (event, state) => {
       verify(event);
       taskbarPlayback?.(state);
+      background.playback(state);
     });
   }
   ipcMain.handle("app-scale:get", (event) => {
@@ -183,22 +199,37 @@ function installBridge() {
     verify(event);
     return upstream?.href ?? null;
   });
-  ipcMain.handle("server:connect", async (event, value) => {
+  ipcMain.handle("server:profiles", (event) => {
+    if (verify(event).pathname !== "/connect")
+      throw Error("Open server setup first.");
+    return serverProfiles(addressFile, upstream);
+  });
+  ipcMain.handle("server:forget", async (event, value) => {
+    if (verify(event).pathname !== "/connect" || switching)
+      throw Error("Server setup unavailable.");
+    switching = true;
+    try {
+      await forgetServer(addressFile, value, upstream);
+    } finally {
+      switching = false;
+    }
+  });
+  ipcMain.handle("server:connect", async (event, value, name) => {
     if (verify(event).pathname !== "/connect")
       return { error: "Open the server setup screen first." };
     if (switching) return { error: "ZenStream is already connecting." };
     switching = true;
     try {
-      const address = await checkServerAddress(value);
+      const address = await resolveServerAddress(addressFile, value);
       if (verify(event).pathname !== "/connect")
         return { error: "The setup window was closed." };
-      await saveServerAddress(addressFile, address);
+      await saveServerAddress(addressFile, address, name, upstream);
       if (address.href === upstream?.href) {
         await service?.setOffline(false);
         await window.loadURL(gateway.origin + landingPage());
       } else {
         store.set("offline:" + address.href, false);
-        await openWindow(address, false);
+        await openWindow(address);
       }
       return {};
     } catch (error) {
@@ -245,8 +276,16 @@ async function launch() {
   );
   if (!windowIcon.isEmpty()) app.dock?.setIcon(windowIcon);
   webOrigin = await startWeb(directory, gateway.origin);
+  background = require("./background.cjs").createBackground({
+    app,
+    Tray,
+    Menu,
+    icon: windowIcon,
+    getWindow: () => window,
+  });
   installBridge();
-  await openWindow(initial, !saved && Boolean(developmentAddress));
+  await openWindow(initial);
+  require("./updates.cjs").startUpdates(app);
 }
 
 function landingPage() {
@@ -260,14 +299,12 @@ function landingPage() {
 const TITLE_BAR_HEIGHT = 28;
 const TITLE_BAR_COLOR = "#111111";
 
-async function openWindow(address, development) {
+async function openWindow(address) {
   const previous = window;
-  const partition = development
-    ? undefined
-    : address
-      ? "persist:zenstream-" +
-        createHash("sha256").update(address.href).digest("hex")
-      : "zenstream-setup";
+  const partition = address
+    ? "persist:zenstream-" +
+      createHash("sha256").update(address.href).digest("hex")
+    : "zenstream-setup";
   const wasMaximized = previous?.isMaximized();
   const current = new BrowserWindow({
     ...previous?.getBounds(),
@@ -302,7 +339,13 @@ async function openWindow(address, development) {
   gateway.disconnect();
   service?.stop();
   service = undefined;
+  background.playback(null);
+  background.transfers([]);
   window = current;
+  current.on("close", background.onClose);
+  current.webContents.on("render-process-gone", () => {
+    if (current === window) background.playback(null);
+  });
   taskbarPlayback =
     process.platform === "win32" ? createTaskbarPlayback(current) : undefined;
   previous?.destroy();
@@ -368,10 +411,14 @@ async function openWindow(address, development) {
       origin: gateway.origin,
       cookies: browserSession.cookies,
       store,
-      onOffline: () => gateway.disconnect(),
+      onOffline: () => {
+        if (window === current) gateway.disconnect();
+      },
       changed: (snapshot) => {
-        if (!current.isDestroyed() && window === current)
+        if (!current.isDestroyed() && window === current) {
+          background.transfers(snapshot.entries);
           current.webContents.send("downloads:change", snapshot);
+        }
       },
     });
     await service.probe();
@@ -384,10 +431,14 @@ async function openWindow(address, development) {
 
 if (process.env.ZENSTREAM_DESKTOP_USER_DATA)
   app.setPath("userData", resolve(process.env.ZENSTREAM_DESKTOP_USER_DATA));
+else if (process.platform === "win32" && app.isPackaged)
+  app.setPath("userData", join(app.getPath("appData"), "zenstream-desktop"));
+if (process.platform === "win32")
+  app.setAppUserModelId("space.amai.zenstream.desktop");
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on("second-instance", () => {
-    if (window && !window.isDestroyed()) window.focus();
+    background?.show();
   });
   app
     .whenReady()
@@ -399,6 +450,7 @@ else {
 }
 app.on("window-all-closed", () => app.quit());
 app.on("before-quit", () => {
+  background?.dispose();
   service?.stop();
   web?.kill();
   gateway?.close();
