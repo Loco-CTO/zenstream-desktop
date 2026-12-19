@@ -1,7 +1,8 @@
 const { createHash, randomUUID } = require("node:crypto");
 const { createReadStream, createWriteStream } = require("node:fs");
 const { mkdir, rename, rm, stat, writeFile } = require("node:fs/promises");
-const { join } = require("node:path");
+const { statfsSync, accessSync, constants, statSync } = require("node:fs");
+const { join, isAbsolute } = require("node:path");
 const { Readable, Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const { setTimeout: delay } = require("node:timers/promises");
@@ -86,6 +87,17 @@ function belongsToSeries(entry, follow) {
   );
 }
 
+class CapacityError extends Error {}
+
+function available(folder) {
+  try {
+    const { bavail, bsize } = statfsSync(folder);
+    return bavail * bsize;
+  } catch {
+    return null;
+  }
+}
+
 class DesktopDownloads {
   constructor({
     upstream,
@@ -104,7 +116,21 @@ class DesktopDownloads {
     this.onOffline = onOffline;
     this.profileKey = "profile:" + upstream.href;
     this.profile = this.store.get(this.profileKey, null);
-    if (this.profile) this.pruneEmptySeriesFollows(this.profile.scope);
+    if (this.profile) {
+      const { scope } = this.profile;
+      const owner = this.store.get("scope-owner:" + scope, null);
+      if (owner && owner !== upstream.href) this.profile = null;
+      else {
+        this.store.set("scope-owner:" + scope, upstream.href);
+        this.pruneEmptySeriesFollows(scope);
+      }
+    }
+    this.preferences = this.store.get("download-storage", {
+      limitBytes: 0,
+      autoDownload: true,
+      ahead: 0,
+      folder: join(this.store.directory, "assets"),
+    });
     this.modeKey = "offline:" + upstream.href;
     this.offline = Boolean(this.profile) && this.store.get(this.modeKey, false);
     this.quality = this.store.get("quality", "original");
@@ -114,6 +140,60 @@ class DesktopDownloads {
     this.nextSeriesCheck = 0;
   }
 
+  updateStorage({
+    limitBytes = this.preferences.limitBytes,
+    autoDownload = this.preferences.autoDownload,
+    ahead = this.preferences.ahead,
+  }) {
+    if (
+      !Number.isSafeInteger(limitBytes) ||
+      limitBytes < 0 ||
+      typeof autoDownload !== "boolean" ||
+      !Number.isInteger(ahead) ||
+      ahead < 0 ||
+      ahead > 100
+    )
+      throw new Error("Invalid download preferences.");
+    this.savePreferences({ limitBytes, autoDownload, ahead });
+    this.nextSeriesCheck = 0;
+    void this.refreshSeries();
+  }
+
+  savePreferences(change) {
+    const next = { ...this.preferences, ...change };
+    this.store.set("download-storage", next);
+    this.preferences = next;
+    this.emit();
+  }
+
+  setDownloadFolder(folder) {
+    if (!isAbsolute(folder) || !statSync(folder).isDirectory())
+      throw new Error("Choose an existing download folder.");
+    accessSync(folder, constants.W_OK);
+    this.savePreferences({ folder });
+  }
+
+  usedBytes(exclude = "") {
+    return this.store.db
+      .prepare(
+        "SELECT TOTAL(COALESCE(json_extract(data,'$.received'),0) + COALESCE(json_extract(data,'$.attachmentBytes'),0)) AS bytes FROM downloads WHERE id <> ?",
+      )
+      .get(exclude).bytes;
+  }
+
+  checkCapacity(entry, size, remaining, folder) {
+    const limit = this.preferences.limitBytes;
+    if (limit && this.usedBytes(entry.id) + size > limit)
+      throw new CapacityError(
+        "Download storage limit reached. Increase the limit or remove downloads, then retry.",
+      );
+    const free = available(folder);
+    if (free !== null && free < remaining + 64 * 1024 * 1024)
+      throw new CapacityError(
+        "Not enough free disk space. Free up space and retry.",
+      );
+  }
+
   snapshot() {
     return {
       profile: this.profile?.username ?? null,
@@ -121,6 +201,15 @@ class DesktopDownloads {
       connected: this.connected,
       authenticated: this.authenticated,
       quality: this.quality,
+      storage: {
+        ...this.preferences,
+        usedBytes: this.usedBytes(),
+        freeBytes: available(
+          this.preferences.folder === join(this.store.directory, "assets")
+            ? this.store.directory
+            : this.preferences.folder,
+        ),
+      },
       followedSeries: this.profile
         ? this.seriesFollows(this.profile.scope).map(({ id, title }) => ({
             id,
@@ -129,7 +218,7 @@ class DesktopDownloads {
         : [],
       entries: this.store
         .list(this.profile?.scope)
-        .map(({ files, assetId, selectionId, ...entry }) => ({
+        .map(({ root, files, assetId, selectionId, ...entry }) => ({
           ...entry,
           url: files?.media ? mediaUrl(entry.id, "media") : null,
           artwork: files?.artwork ? mediaUrl(entry.id, "artwork") : null,
@@ -233,7 +322,15 @@ class DesktopDownloads {
         this.resetSeriesChecks();
         return;
       }
-      const scope = JSON.stringify([info.serverInstanceId, user.id]);
+      const legacy = JSON.stringify([info.serverInstanceId, user.id]);
+      const scope =
+        this.store.get("scope-owner:" + legacy, null) === this.upstream.href
+          ? legacy
+          : JSON.stringify([
+              info.serverInstanceId,
+              user.id,
+              this.upstream.href,
+            ]);
       if (this.profile?.scope !== scope) {
         this.running?.controller.abort();
         this.preparing?.controller.abort();
@@ -298,6 +395,7 @@ class DesktopDownloads {
       known.add(metadata.itemId);
       entries.push({
         ...metadata,
+        root: this.preferences.folder,
         id: randomUUID(),
         quality,
         status: "queued",
@@ -387,6 +485,7 @@ class DesktopDownloads {
       Overview: episode.metadata?.overview ?? episode.metadata?.description,
       ProductionYear: Number(episode.metadata?.year) || null,
       UserData: {
+        Played: episode.userState?.played,
         PlaybackPositionTicks:
           Number(episode.userState?.positionSeconds) * 10_000_000,
       },
@@ -408,7 +507,30 @@ class DesktopDownloads {
       return;
 
     const seen = new Set(current?.seen);
-    const newEpisodes = episodes.filter(({ Id }) => !seen.has(Id));
+    if (!isNew && !this.preferences.autoDownload) return;
+    let newEpisodes = episodes.filter(({ Id }) => !seen.has(Id));
+    if (this.preferences.ahead) {
+      const watched = new Set(
+        episodes.filter((e) => e.UserData?.Played).map((e) => e.Id),
+      );
+      const pending = this.store
+        .list(scope)
+        .filter(
+          (e) =>
+            belongsToSeries(e, follow) &&
+            !e.completed &&
+            !watched.has(e.itemId),
+        );
+      const known = new Set(pending.map((e) => e.itemId));
+      newEpisodes = newEpisodes
+        .filter((e) => !watched.has(e.Id) && !known.has(e.Id))
+        .sort(
+          (a, b) =>
+            (a.ParentIndexNumber ?? 0) - (b.ParentIndexNumber ?? 0) ||
+            (a.IndexNumber ?? 0) - (b.IndexNumber ?? 0),
+        )
+        .slice(0, Math.max(0, this.preferences.ahead - pending.length));
+    }
     if (!isNew && !newEpisodes.length) return;
     const entries = this.queueEntries(scope, newEpisodes);
     for (const { Id } of newEpisodes) seen.add(Id);
@@ -472,6 +594,7 @@ class DesktopDownloads {
 
   async refreshSeries() {
     if (
+      !this.preferences.autoDownload ||
       this.refreshingSeries ||
       this.stopped ||
       this.offline ||
@@ -521,6 +644,7 @@ class DesktopDownloads {
         assetId: entry.status === "paused" ? entry.assetId : null,
         preparationStage: null,
         selectionId: entry.status === "paused" ? entry.selectionId : null,
+        attempts: 0,
         retry: entry.status === "failed",
       });
     } else if (action === "remove") {
@@ -544,7 +668,10 @@ class DesktopDownloads {
         job.controller.abort();
         await job.promise;
       }
-      await rm(this.store.folder(id), { recursive: true, force: true });
+      await rm(this.store.folder(id, entry.root), {
+        recursive: true,
+        force: true,
+      });
       if (!this.offline && entry.selectionId) {
         void this.fetch(
           "/api/offline/selections/" + encodeURIComponent(entry.selectionId),
@@ -653,7 +780,7 @@ class DesktopDownloads {
   }
 
   async download(scope, entry, signal, prepareOnly = false) {
-    const folder = this.store.folder(entry.id);
+    const folder = this.store.folder(entry.id, entry.root);
     const write = (values) => {
       signal.throwIfAborted();
       Object.assign(entry, values);
@@ -785,6 +912,8 @@ class DesktopDownloads {
 
       this.running.ready = true;
       this.pump();
+      if (entry.root && entry.root !== join(this.store.directory, "assets"))
+        await stat(entry.root);
       await mkdir(folder, { recursive: true });
       const partial = join(folder, "partial");
       const existing = await stat(partial).catch(() => null);
@@ -794,8 +923,28 @@ class DesktopDownloads {
           ? existing.size
           : 0;
       if (!offset) await rm(partial, { force: true });
+      this.checkCapacity(
+        entry,
+        asset.sizeBytes,
+        asset.sizeBytes - offset,
+        folder,
+      );
       const bundle = asset.bundleUrl ? await request(asset.bundleUrl) : {};
-      const files = await this.attachments(folder, entry, bundle, signal);
+      // Replacing a partial also replaces its optional bundle files.
+      for (const name of [
+        "artwork",
+        ...(entry.files?.subtitles ?? []).map((t) => t.name),
+      ]) {
+        await rm(join(folder, name), { force: true });
+      }
+      const files = await this.attachments(
+        folder,
+        entry,
+        bundle,
+        signal,
+        asset.sizeBytes,
+        offset,
+      );
       write({
         partialHash: asset.sha256,
         status: "downloading",
@@ -805,51 +954,66 @@ class DesktopDownloads {
         files: { ...files, media: false },
       });
       if (offset < asset.sizeBytes) {
-        const response = await this.fetch(asset.contentUrl, {
-          signal,
-          headers: offset
-            ? {
-                Range: "bytes=" + offset + "-",
-                "If-Range": '"' + asset.sha256 + '"',
-              }
-            : {},
-        });
-        if (
-          response.status === 206 &&
-          !response.headers
-            .get("content-range")
-            ?.startsWith("bytes " + offset + "-")
-        ) {
-          await response.body?.cancel();
-          throw new Error("Orchestrator returned the wrong range.");
-        }
-        if (response.status === 200) offset = 0;
-        else if (response.status !== 206)
-          throw new Error(
-            "Orchestrator returned an unexpected content response.",
-          );
-        let received = offset;
-        let lastUpdate = 0;
-        const counter = new Transform({
-          transform: (chunk, _encoding, callback) => {
-            received += chunk.length;
-            if (received > asset.sizeBytes) {
-              callback(new Error("The download exceeded its expected size."));
-              return;
-            }
-            if (!signal.aborted && Date.now() - lastUpdate > 300) {
-              lastUpdate = Date.now();
-              write({ received });
-            }
-            callback(null, chunk);
-          },
-        });
-        await pipeline(
-          Readable.fromWeb(response.body),
-          counter,
-          createWriteStream(partial, { flags: offset ? "a" : "w" }),
-          { signal },
+        const timeout = new AbortController();
+        const transfer = AbortSignal.any([signal, timeout.signal]);
+        const watchdog = setTimeout(
+          () => timeout.abort(new Error("Transfer timed out.")),
+          45000,
         );
+        try {
+          const response = await this.fetch(asset.contentUrl, {
+            signal: transfer,
+            headers: offset
+              ? {
+                  Range: "bytes=" + offset + "-",
+                  "If-Range": '"' + asset.sha256 + '"',
+                }
+              : {},
+          });
+          if (
+            response.status === 206 &&
+            !response.headers
+              .get("content-range")
+              ?.startsWith("bytes " + offset + "-")
+          ) {
+            await response.body?.cancel();
+            throw new Error("Orchestrator returned the wrong range.");
+          }
+          if (response.status === 200) offset = 0;
+          else if (response.status !== 206)
+            throw new Error(
+              "Orchestrator returned an unexpected content response.",
+            );
+          let received = offset;
+          let lastUpdate = 0;
+          const counter = new Transform({
+            transform: (chunk, _encoding, callback) => {
+              watchdog.refresh();
+              received += chunk.length;
+              if (received > asset.sizeBytes) {
+                callback(new Error("The download exceeded its expected size."));
+                return;
+              }
+              if (!signal.aborted && Date.now() - lastUpdate > 300) {
+                lastUpdate = Date.now();
+                write({ received });
+              }
+              callback(null, chunk);
+            },
+          });
+          await pipeline(
+            Readable.fromWeb(response.body),
+            counter,
+            createWriteStream(partial, { flags: offset ? "a" : "w" }),
+            { signal: transfer },
+          );
+        } catch (error) {
+          if (timeout.signal.aborted)
+            throw new DOMException("Transfer timed out.", "TimeoutError");
+          throw error;
+        } finally {
+          clearTimeout(watchdog);
+        }
       }
       const hash = createHash("sha256");
       for await (const bytes of createReadStream(partial, { signal }))
@@ -881,6 +1045,7 @@ class DesktopDownloads {
             : "video/mp4";
       write({
         status: "saved",
+        attempts: 0,
         received: asset.sizeBytes,
         total: asset.sizeBytes,
         files,
@@ -889,6 +1054,21 @@ class DesktopDownloads {
       });
     } catch (error) {
       if (signal.aborted) return;
+      const attempts = entry.attempts ?? 0;
+      const transient =
+        [408, 429, 500, 502, 503, 504].includes(error.status) ||
+        error.name === "TimeoutError" ||
+        error.message === "fetch failed" ||
+        ["ECONNRESET", "UND_ERR_SOCKET", "ERR_STREAM_PREMATURE_CLOSE"].includes(
+          error.cause?.code ?? error.code,
+        );
+      if (transient && attempts < 3) {
+        write({ status: "queued", attempts: attempts + 1 });
+        await delay(1000 * 2 ** attempts, undefined, { signal }).catch(
+          () => {},
+        );
+        return;
+      }
       const message =
         error instanceof HttpError
           ? error.status === 401
@@ -903,8 +1083,9 @@ class DesktopDownloads {
     }
   }
 
-  async attachments(folder, entry, bundle, signal) {
+  async attachments(folder, entry, bundle, signal, size, offset) {
     const result = { media: true, subtitles: [] };
+    entry.attachmentBytes = 0;
     const save = async (resource, filename, kind) => {
       const requestSignal = AbortSignal.any([
         signal,
@@ -924,11 +1105,20 @@ class DesktopDownloads {
           if (length > 8 * 1024 * 1024) return null;
           chunks.push(chunk);
         }
+        this.checkCapacity(
+          entry,
+          size + entry.attachmentBytes + length,
+          size - offset + length,
+          folder,
+        );
         await writeFile(join(folder, filename), Buffer.concat(chunks), {
           signal: requestSignal,
         });
+        entry.attachmentBytes += length;
         return mime;
-      } catch {
+      } catch (error) {
+        if (error instanceof CapacityError || error.code === "ENOSPC")
+          throw error;
         return null;
       }
     };
@@ -1025,6 +1215,10 @@ class DesktopDownloads {
       throw error;
     }
     this.emit();
+    if (complete && this.preferences.ahead) {
+      this.nextSeriesCheck = 0;
+      void this.refreshSeries();
+    }
     void this.sync();
   }
 
@@ -1102,7 +1296,7 @@ class DesktopDownloads {
             : null;
     if (!mime || (file !== "artwork" && entry?.status !== "saved"))
       return new Response(null, { status: 404 });
-    const target = join(this.store.folder(id), file);
+    const target = join(this.store.folder(id, entry.root), file);
     const data = await stat(target).catch(() => null);
     if (!data?.isFile() || (file === "media" && data.size !== entry.total))
       return new Response(null, { status: 404 });

@@ -85,8 +85,8 @@ class DownloadStore {
     });
   }
 
-  folder(id) {
-    return join(this.directory, "assets", id);
+  folder(id, root = join(this.directory, "assets")) {
+    return join(root, id);
   }
 }
 

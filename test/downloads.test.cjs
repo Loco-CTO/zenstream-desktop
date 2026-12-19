@@ -354,3 +354,118 @@ test("prepares exactly one item ahead during transfer and reuses its ready asset
     "caminandes-music",
   ]);
 });
+
+test("quota, folder persistence, automatic retry and cross-server isolation", async (context) => {
+  const { server } = previewServer({
+    video: randomBytes(65536),
+    artwork: Buffer.from("artwork"),
+  });
+  const address = await listen(server);
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-limit-"));
+  const settings = {
+    upstream: new URL(address),
+    origin: address,
+    directory,
+    changed() {},
+    cookies: {
+      get: async () => [{ name: "zenstream-session", value: "preview-only" }],
+    },
+  };
+  const desktop = new DesktopDownloads(settings);
+  context.after(async () => {
+    desktop.stop();
+    server.closeAllConnections();
+    server.close();
+    desktop.store.db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await desktop.probe();
+  assert.throws(() => desktop.updateStorage({ limitBytes: -1 }));
+  assert.throws(() => desktop.setDownloadFolder("relative"));
+  desktop.setDownloadFolder(directory);
+  desktop.updateStorage({ limitBytes: 1000 });
+  await desktop.enqueue({ Id: "llama-drama", Type: "Episode" });
+  const first = () => desktop.snapshot().entries[0];
+  await until(() => first()?.status === "failed");
+  assert.match(first().error, /limit reached/);
+  desktop.updateStorage({ limitBytes: 0 });
+  const fetch = desktop.fetch.bind(desktop);
+  let fail = true;
+  desktop.fetch = async (...args) => {
+    if (fail && args[0].includes("/offline/")) {
+      fail = false;
+      throw new TypeError("fetch failed");
+    }
+    return fetch(...args);
+  };
+  await desktop.action(first().id, "retry");
+  await until(() => first().status === "saved");
+  assert.ok(desktop.snapshot().storage.usedBytes > 65536);
+  desktop.setDownloadFolder(tmpdir());
+  const restored = new DesktopDownloads({ ...settings, store: desktop.store });
+  assert.equal(restored.snapshot().storage.folder, tmpdir());
+  assert.equal(
+    (await restored.local(new Request(first().url, { method: "HEAD" }))).status,
+    200,
+  );
+  restored.stop();
+  const other = new DesktopDownloads({
+    ...settings,
+    store: desktop.store,
+    upstream: new URL(address + "/alternate"),
+  });
+  other.json = desktop.json.bind(desktop);
+  await other.probe();
+  assert.ok(other.authenticated);
+  assert.equal(other.snapshot().entries.length, 0);
+  other.stop();
+  await desktop.action(first().id, "remove");
+  assert.equal(desktop.snapshot().storage.usedBytes, 0);
+});
+
+test("smart downloads skip watched episodes, refill in order and keep completed files", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-ahead-"));
+  const desktop = new DesktopDownloads({
+    directory,
+    upstream: new URL("http://localhost"),
+    changed() {},
+  });
+  context.after(async () => {
+    desktop.stop();
+    desktop.store.db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  desktop.pump = () => {};
+  desktop.sync = async () => {};
+  desktop.authenticated = true;
+  desktop.profile = { scope: "a" };
+  desktop.supported = ["original"];
+  desktop.updateStorage({ ahead: 1 });
+  const follow = { id: "show", generation: "a" };
+  const episodes = [3, 2, 1].map((n) => ({
+    Id: String(n),
+    Type: "Episode",
+    SeriesId: "show",
+    IndexNumber: n,
+    UserData: { Played: n === 1 },
+  }));
+  desktop.seriesEpisodes = async () => episodes;
+  desktop.saveSeriesEpisodes(
+    "a",
+    follow,
+    episodes,
+    true,
+    desktop.seriesController.signal,
+  );
+  const queued = () => desktop.snapshot().entries.map((e) => e.itemId);
+  assert.deepEqual(queued(), ["2"]);
+  desktop.updateStorage({ autoDownload: false });
+  const entry = desktop.store.list("a")[0];
+  desktop.store.write("a", { ...entry, status: "saved" });
+  desktop.checkpoint(entry.id, 10, 10, true);
+  await desktop.refreshSeries();
+  assert.deepEqual(queued(), ["2"]);
+  desktop.updateStorage({ autoDownload: true });
+  await until(() => queued().length === 2);
+  assert.deepEqual(queued(), ["3", "2"]);
+});
