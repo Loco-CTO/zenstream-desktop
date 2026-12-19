@@ -6,9 +6,17 @@
   "main": "src/main.cjs",
   "scripts": {
     "start": "electron .",
-    "test": "node --test test/*.test.cjs"
+    "test": "node --test test/*.test.cjs",
+    "dist:win": "electron-builder --config electron-builder.cjs --win --x64 --publish never"
   },
   "devDependencies": {
-    "electron": "45.4.1"
-  }
+    "electron": "45.4.1",
+    "electron-builder": "26.18.0"
+  },
+  "dependencies": {
+    "@xhayper/discord-rpc": "1.5.1",
+    "electron-updater": "6.8.11"
+  },
+  "description": "ZenStream desktop media player",
+  "author": "Loco-CTO"
 }

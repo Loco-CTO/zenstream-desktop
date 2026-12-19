@@ -40,3 +40,29 @@ Desktop uses the ZenStream Orchestrator compatibility line. The initial package 
 ## License
 
 AGPL-3.0-or-later.
+## Windows installer and updates
+
+Use a Windows x64 checkout and a matching production Web build. Build Web
+first with standalone output enabled. Set ZENSTREAM_WEB_DIR to the Web
+checkout (the parent of .next), run npm ci, npm test, then npm run dist:win.
+The installer, blockmap, and latest.yml land in dist. The build never publishes.
+The installer includes the standalone server, static files, and Web icon.
+It retains the user profile on uninstall.
+
+Development builds without ZENSTREAM_WINDOWS_PUBLISHER are for local testing
+and skip online update checks. For a release set ZENSTREAM_WINDOWS_PUBLISHER
+to the signing certificate subject common name and provide electron-builder
+signing credentials (WIN_CSC_LINK and WIN_CSC_KEY_PASSWORD) through a secret
+store. This enables mandatory signing. Verify both the Setup executable and
+installed ZenStream.exe with Get-AuthenticodeSignature before distribution.
+Confirm the expected publisherName in resources/app-update.yml.
+
+Each compatibility line uses a dedicated public GitHub Releases channel on
+Loco-CTO/zenstream-desktop. For 1.12.x, publish the signed installer and
+matching blockmap to the windows-1.12 release, then replace latest.yml last.
+Keep previous assets available for differential updates. No token ships in
+the client, so private release assets cannot serve as this feed. Installed
+release builds check on launch and every six hours. Only newer stable patches
+on the same major.minor line download. Electron-updater validates the checksum
+and Windows publisher and installs on application quit. Changing compatibility
+lines requires explicitly installing the newer installer.
