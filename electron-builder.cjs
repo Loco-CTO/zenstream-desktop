@@ -1,14 +1,18 @@
 const fs = require("node:fs");
 const path = require("node:path");
-const { version } = require("./package.json");
+const build = JSON.parse(process.env.ZENSTREAM_BUILD_INFO);
 
-const line = version.split(".").slice(0, 2).join(".");
 const publisher = process.env.ZENSTREAM_WINDOWS_PUBLISHER?.trim();
 const signed = !!publisher;
-if (!process.env.ZENSTREAM_WEB_DIR) throw new Error("Set ZENSTREAM_WEB_DIR to the built Web checkout");
+if (!process.env.ZENSTREAM_WEB_DIR)
+  throw new Error("Set ZENSTREAM_WEB_DIR to the built Web checkout");
 const web = path.resolve(process.env.ZENSTREAM_WEB_DIR);
 const standalone = path.join(web, ".next", "standalone");
-for (const asset of [".next/standalone/server.js", ".next/static", "public/icon.png"]) {
+for (const asset of [
+  ".next/standalone/server.js",
+  ".next/static",
+  "public/icon.png",
+]) {
   fs.accessSync(path.join(web, asset));
 }
 
@@ -16,13 +20,21 @@ for (const asset of [".next/standalone/server.js", ".next/static", "public/icon.
 // reject conflicting versions rather than silently shipping a broken graph.
 function bundleWeb({ appOutDir }) {
   const target = path.join(appOutDir, "resources", "web");
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(
+    path.join(appOutDir, "resources", "renderer-build.json"),
+    JSON.stringify(build, null, 2),
+  );
   const modules = path.join(standalone, "node_modules");
   const store = path.join(modules, ".pnpm");
-  const copy = (from, to) => fs.cpSync(from, to, {
-    recursive: true,
-    filter: (file) => file !== store && !path.basename(file).startsWith(".env") &&
-      !fs.lstatSync(file).isSymbolicLink(),
-  });
+  const copy = (from, to) =>
+    fs.cpSync(from, to, {
+      recursive: true,
+      filter: (file) =>
+        file !== store &&
+        !path.basename(file).startsWith(".env") &&
+        !fs.lstatSync(file).isSymbolicLink(),
+    });
   copy(standalone, target);
   if (fs.existsSync(store)) {
     function hoist(folder, scope = "") {
@@ -34,7 +46,8 @@ function bundleWeb({ appOutDir }) {
           continue;
         }
         const dest = path.join(target, "node_modules", scope, dir.name);
-        if (fs.existsSync(dest)) throw new Error("Duplicate standalone package: " + dest);
+        if (fs.existsSync(dest))
+          throw new Error("Duplicate standalone package: " + dest);
         copy(source, dest);
       }
     }
@@ -43,7 +56,8 @@ function bundleWeb({ appOutDir }) {
       if (fs.existsSync(folder)) hoist(folder);
     }
   }
-  for (const asset of ["public", ".next/static"]) copy(path.join(web, asset), path.join(target, asset));
+  for (const asset of ["public", ".next/static"])
+    copy(path.join(web, asset), path.join(target, asset));
 }
 
 module.exports = {
@@ -51,7 +65,11 @@ module.exports = {
   productName: "ZenStream",
   files: ["src/**/*", "package.json", "LICENSE"],
   afterPack: bundleWeb,
-  extraMetadata: { signedUpdates: signed },
+  extraMetadata: {
+    version: build.desktopVersion,
+    rendererBuild: build,
+    signedUpdates: signed && build.channel === "stable",
+  },
   forceCodeSigning: signed,
   win: {
     target: "nsis",
@@ -67,7 +85,7 @@ module.exports = {
   },
   publish: {
     provider: "generic",
-    url: "https://github.com/Loco-CTO/zenstream-desktop/releases/download/windows-" + line + "/",
+    url: "https://github.com/Loco-CTO/zenstream-desktop/releases/latest/download/",
     useMultipleRangeRequest: false,
   },
 };

@@ -265,6 +265,11 @@ async function launch() {
   const port = Number(await readFile(portFile, "utf8").catch(() => "0"));
   const preferred =
     Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 0;
+  const directory = resolve(
+    app.isPackaged ? join(process.resourcesPath, "web") :
+      process.env.ZENSTREAM_WEB_DIR || join(app.getAppPath(), "..", "zenstream"),
+  );
+  const development = !app.isPackaged && !existsSync(join(directory, "server.js"));
   const startGateway = (fallbackPort) =>
     createGateway(
       () => upstream,
@@ -272,15 +277,14 @@ async function launch() {
       () => service?.offline === true,
       fallbackPort,
       () => activeWindowKey,
+      development,
     );
   gateway = await startGateway(preferred).catch((error) => {
     if (!preferred || error.code !== "EADDRINUSE") throw error;
     return startGateway(0);
   });
   await writeFile(portFile, new URL(gateway.origin).port);
-  const directory = resolve(
-    process.env.ZENSTREAM_WEB_DIR || join(process.resourcesPath, "web"),
-  );
+
   windowIcon = nativeImage.createFromPath(
     join(directory, "public", "icon.png"),
   );
@@ -343,6 +347,12 @@ async function openWindow(address) {
       contextIsolation: true,
       sandbox: true,
       preload: join(__dirname, "preload.cjs"),
+      additionalArguments: [
+        "--zenstream-build=" + JSON.stringify({
+          ...require("../package.json").rendererBuild,
+          desktopVersion: app.getVersion(),
+        }),
+      ],
     },
   });
   activeWindowKey = undefined;

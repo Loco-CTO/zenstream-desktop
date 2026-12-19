@@ -5,9 +5,10 @@
   "license": "AGPL-3.0-or-later",
   "main": "src/main.cjs",
   "scripts": {
+    "smoke": "node scripts/smoke.cjs",
     "start": "electron .",
     "test": "node --test test/*.test.cjs",
-    "dist:win": "electron-builder --config electron-builder.cjs --win --x64 --publish never"
+    "dist:win": "node scripts/package.cjs"
   },
   "devDependencies": {
     "electron": "45.4.1",

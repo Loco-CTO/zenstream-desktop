@@ -34,6 +34,7 @@ async function createGateway(
   offline,
   port,
   activeWindowKey,
+  development = false,
 ) {
   let origin;
   const upstreamConnections = new Set();
@@ -111,7 +112,9 @@ async function createGateway(
   });
   server.on("upgrade", (request, socket, head) => {
     const route = target(request);
-    if (!route?.address || !route.api || offline()) {
+    const hotReload = development && route?.address?.pathname === "/_next/webpack-hmr"
+      && request.headers.origin === origin;
+    if (!route?.address || (route.api ? offline() : !hotReload)) {
       socket.destroy();
       return;
     }
@@ -140,7 +143,7 @@ async function createGateway(
       socket.write("\r\n");
       if (head.length) remote.write(head);
       if (rest.length) socket.write(rest);
-      track(remote);
+      if (route.api) track(remote);
       remote.on("error", () => socket.destroy());
       socket.on("error", () => remote.destroy());
       remote.pipe(socket).pipe(remote);

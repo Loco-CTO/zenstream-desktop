@@ -1,0 +1,126 @@
+name: Desktop
+on:
+  push:
+    branches: [main]
+  pull_request:
+  repository_dispatch:
+    types: [web-published]
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+    inputs:
+      web_tag:
+        description: Published Web tag (defaults to latest stable)
+        type: string
+      desktop_version:
+        description: Optional host patch version without v
+        type: string
+permissions:
+  contents: read
+jobs:
+  resolve:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      builds: ${{ steps.resolve.outputs.builds }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEB_TAG: ${{ inputs.web_tag || github.event.client_payload.tag }}
+          WEB_SHA: ${{ github.event.client_payload.sha }}
+          DESKTOP_VERSION: ${{ inputs.desktop_version }}
+        run: node scripts/resolve-release.cjs
+  windows:
+    needs: resolve
+    if: needs.resolve.outputs.builds != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        build: ${{ fromJSON(needs.resolve.outputs.builds) }}
+    concurrency: windows-${{ matrix.build.target || github.sha }}
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: zenstream-desktop
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: zenstream-desktop
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: Loco-CTO/zenstream
+          ref: ${{ matrix.build.sha }}
+          path: zenstream
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11.10.0
+          package_json_file: zenstream/package.json
+      - run: pnpm install --frozen-lockfile
+        working-directory: zenstream
+      - run: npm ci
+      - run: npm test
+      - run: pnpm exec vitest run desktop
+        working-directory: zenstream
+      - name: Build from the resolved Web commit
+        env:
+          ZENSTREAM_WEB_SHA: ${{ matrix.build.sha }}
+          WEB_TAG: ${{ matrix.build.tag }}
+          TARGET_TAG: ${{ matrix.build.target }}
+          ZENSTREAM_WINDOWS_PUBLISHER: ${{ matrix.build.target && vars.ZENSTREAM_WINDOWS_PUBLISHER || '' }}
+          WIN_CSC_LINK: ${{ matrix.build.target && secrets.WIN_CSC_LINK || '' }}
+          WIN_CSC_KEY_PASSWORD: ${{ matrix.build.target && secrets.WIN_CSC_KEY_PASSWORD || '' }}
+        run: |
+          if ($env:TARGET_TAG) {
+            $env:DESKTOP_VERSION = $env:TARGET_TAG.Substring(1)
+            npm run dist:win
+          } else {
+            npm run dist:win -- --dir
+          }
+      - run: npm run smoke
+      - if: matrix.build.target
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.build.target }}
+          if-no-files-found: error
+          path: |
+            zenstream-desktop/dist/*.exe
+            zenstream-desktop/dist/*.blockmap
+            zenstream-desktop/dist/*.yml
+            !zenstream-desktop/dist/builder-*.yml
+            zenstream-desktop/dist/renderer-build.json
+  draft:
+    needs: [resolve, windows]
+    if: github.ref == 'refs/heads/main' && contains(fromJSON('["schedule","workflow_dispatch","repository_dispatch"]'), github.event_name) && needs.resolve.outputs.builds != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        build: ${{ fromJSON(needs.resolve.outputs.builds) }}
+    concurrency: draft-${{ matrix.build.target }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer-${{ matrix.build.target }}
+          path: files
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ matrix.build.target }}
+          WEB: ${{ matrix.build.tag }}
+          SHA: ${{ matrix.build.sha }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then exit 0; fi
+          flags=()
+          if [[ "$TAG" == *-rc.* ]]; then flags+=(--prerelease); fi
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" "${flags[@]}" \
+            --title "ZenStream Desktop $TAG" --notes "Web $WEB ($SHA). Desktop $GITHUB_SHA." files/*

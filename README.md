@@ -25,11 +25,11 @@ Downloads settings control the folder for new transfers, a device-wide storage l
 
 ## Quick start
 
-Install the companion Web checkout’s dependencies with `pnpm install`. Set `ZENSTREAM_WEB_DIR` and run `npm ci` followed by `npm start` here. Enter your Orchestrator address, select **Connect**, then sign in. Open a title and select **Download** to save it.
+Install the companion Web checkout’s dependencies with `pnpm install`. With sibling directories named `zenstream` and `zenstream-desktop`, run `npm ci` followed by `npm start` here. Enter your Orchestrator address, select **Connect**, then sign in. Open a title and select **Download** to save it.
 
 ## Deployment
 
-For a standalone Web bundle, copy the Web build's `public` and `.next/static` into its standalone directory. Desktop can load that directory with `ZENSTREAM_WEB_DIR`. The host also looks for a bundle under its Electron resources directory at `web/`.
+Development reads the sibling Web checkout directly with hot reload. Set `ZENSTREAM_WEB_DIR` to select a different checkout. Installed builds always load their bundled Web files.
 
 ## Development checks
 
@@ -52,12 +52,9 @@ Desktop uses the ZenStream Orchestrator compatibility line. The initial package 
 AGPL-3.0-or-later.
 ## Windows installer and updates
 
-Use a Windows x64 checkout and a matching production Web build. Build Web
-first with standalone output enabled. Set ZENSTREAM_WEB_DIR to the Web
-checkout (the parent of .next), run npm ci, npm test, then npm run dist:win.
-The installer, blockmap, and latest.yml land in dist. The build never publishes.
-The installer includes the standalone server, static files, and Web icon.
-It retains the user profile on uninstall.
+Install dependencies in both sibling checkouts on Windows x64. Run npm test, npm run dist:win and npm run smoke here. Packaging verifies Web against origin/main and compiles the renderer from scratch. For local paired branch tests set ZENSTREAM_WEB_SHA to the intended full Web commit. Both checkouts must be clean. Settings shows both revisions.
+
+After both integrations land on main, the Desktop workflow tests Web main on pushes and pull requests. Published Web tags trigger matching Desktop drafts via repository dispatch or the hourly check for the latest stable and newer preview. For immediate dispatch configure DESKTOP_DISPATCH_TOKEN on Web with contents write access scoped to Desktop. The poll skips releases predating Desktop support. For host patches use workflow_dispatch with the published Web tag and a new same-line Desktop version. Reserve a distinct version for each release. Review the installer, manifest and channels before publishing a draft. Existing installs receive Web changes through a Desktop update.
 
 Development builds without ZENSTREAM_WINDOWS_PUBLISHER are for local testing
 and skip online update checks. For a release set ZENSTREAM_WINDOWS_PUBLISHER
@@ -67,11 +64,7 @@ store. This enables mandatory signing. Verify both the Setup executable and
 installed ZenStream.exe with Get-AuthenticodeSignature before distribution.
 Confirm the expected publisherName in resources/app-update.yml.
 
-Each compatibility line uses a dedicated public GitHub Releases channel on
-Loco-CTO/zenstream-desktop. For 1.12.x, publish the signed installer and
-matching blockmap to the windows-1.12 release, then replace latest.yml last.
-Keep previous assets available for differential updates. No token ships in
-the client, so private release assets cannot serve as this feed. Installed
+Stable updates use the public latest release assets. Keep the installer, blockmap and latest.yml together and mark RC releases as prereleases. Installed
 release builds check on launch and every six hours. Only newer stable patches
 on the same major.minor line download. Electron-updater validates the checksum
 and Windows publisher and installs on application quit. Changing compatibility

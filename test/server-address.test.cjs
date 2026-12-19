@@ -103,3 +103,38 @@ test("legacy address, offline switching, rename, deduplication and shortcut remo
     /full address/,
   );
 });
+
+test("only development forwards same-origin Next hot reload upgrades", async (context) => {
+  const server = createServer();
+  const seen = [];
+  server.on("upgrade", (req, socket) => {
+    seen.push(req.url);
+    socket.destroy();
+  });
+  const web = await listen(server);
+  context.after(() => server.close());
+  for (const development of [false, true]) {
+    const gateway = await createGateway(
+      () => null,
+      () => web,
+      () => true,
+      0,
+      undefined,
+      development,
+    );
+    context.after(gateway.close);
+    for (const [url, origin] of [
+      ["/_next/webpack-hmr?id=1", gateway.origin],
+      ["/_next/webpack-hmr", "http://example.org"],
+      ["/other", gateway.origin],
+    ]) {
+      await new Promise((resolve) => {
+        const req = require("node:http").get(gateway.origin + url, {
+          headers: { origin, connection: "Upgrade", upgrade: "websocket" },
+        });
+        req.on("error", resolve);
+      });
+    }
+    assert.deepEqual(seen, development ? ["/_next/webpack-hmr?id=1"] : []);
+  }
+});

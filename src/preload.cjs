@@ -15,7 +15,9 @@ ipcRenderer.on("window:fullscreen", (_event, fullscreen) => {
   );
 });
 
+const build = process.argv.findLast((arg) => arg.startsWith("--zenstream-build="));
 contextBridge.exposeInMainWorld("zenstreamDesktop", {
+  build: build && JSON.parse(build.slice("--zenstream-build=".length)),
   serverAddress: () => ipcRenderer.invoke("server:address"),
   serverProfiles: () => ipcRenderer.invoke("server:profiles"),
   forgetServer: (address) => ipcRenderer.invoke("server:forget", address),
