@@ -112,7 +112,7 @@ async function createGateway(
   });
   server.on("upgrade", (request, socket, head) => {
     const route = target(request);
-    const hotReload = development && route?.address?.pathname === "/_next/webpack-hmr"
+    const hotReload = development && route?.address?.pathname === "/_next/hmr"
       && request.headers.origin === origin;
     if (!route?.address || (route.api ? offline() : !hotReload)) {
       socket.destroy();

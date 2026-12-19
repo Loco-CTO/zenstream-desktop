@@ -124,8 +124,8 @@ test("only development forwards same-origin Next hot reload upgrades", async (co
     );
     context.after(gateway.close);
     for (const [url, origin] of [
-      ["/_next/webpack-hmr?id=1", gateway.origin],
-      ["/_next/webpack-hmr", "http://example.org"],
+      ["/_next/hmr?id=1", gateway.origin],
+      ["/_next/hmr", "http://example.org"],
       ["/other", gateway.origin],
     ]) {
       await new Promise((resolve) => {
@@ -135,6 +135,6 @@ test("only development forwards same-origin Next hot reload upgrades", async (co
         req.on("error", resolve);
       });
     }
-    assert.deepEqual(seen, development ? ["/_next/webpack-hmr?id=1"] : []);
+    assert.deepEqual(seen, development ? ["/_next/hmr?id=1"] : []);
   }
 });
