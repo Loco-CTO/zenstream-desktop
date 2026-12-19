@@ -70,3 +70,36 @@ test("previous windows cannot forward cookies after changing servers", async (co
   assert.equal((await get("active-window")).status, 403);
   assert.equal(calls, 1);
 });
+
+test("legacy address, offline switching, rename, deduplication and shortcut removal", async (context) => {
+  const {
+    serverProfiles,
+    resolveServerAddress,
+    forgetServer,
+  } = require("../src/server-address.cjs");
+  const { writeFile } = require("node:fs/promises");
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-profiles-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, "server-address");
+  const home = new URL("https://home.invalid/");
+  const work = new URL("https://home.invalid/work");
+  await writeFile(file, home.href);
+  await saveServerAddress(file, work, " Work ", home);
+  assert.equal((await readServerAddress(file)).href, work.href);
+  assert.equal((await resolveServerAddress(file, home.href)).href, home.href);
+  await saveServerAddress(file, home, "Home");
+  await saveServerAddress(file, home);
+  assert.deepEqual(await serverProfiles(file), [
+    { address: home.href, name: "Home" },
+    { address: work.href, name: "Work" },
+  ]);
+  await assert.rejects(forgetServer(file, home.href, home), /Switch/);
+  await forgetServer(file, work.href, home);
+  assert.deepEqual(await serverProfiles(file), [
+    { address: home.href, name: "Home" },
+  ]);
+  await assert.rejects(
+    resolveServerAddress(file, "file:///bad"),
+    /full address/,
+  );
+});

@@ -1,17 +1,72 @@
 const { readFile, rename, writeFile } = require("node:fs/promises");
 const { serverUrl } = require("./gateway.cjs");
 
-async function readServerAddress(file) {
-  try {
-    return serverUrl((await readFile(file, "utf8")).trim());
-  } catch {
-    return null;
-  }
+function profile(address, name) {
+  const url = serverUrl(address);
+  return {
+    address: url.href,
+    name: (typeof name === "string" && name.trim().slice(0, 80)) || url.host,
+  };
 }
 
-async function saveServerAddress(file, address) {
-  await writeFile(file + ".pending", address.href);
+// The active address is first. Read the original single-address file in place
+// so upgrading retains the same partition and offline catalog.
+async function serverProfiles(file, upstream) {
+  let entries;
+  try {
+    const raw = (await readFile(file, "utf8")).trim();
+    entries = raw.startsWith("[")
+      ? JSON.parse(raw).map(({ address, name }) => profile(address, name))
+      : [profile(raw)];
+  } catch (error) {
+    if (
+      error.code !== "ENOENT" &&
+      !(error instanceof SyntaxError) &&
+      error.code !== "ERR_INVALID_URL"
+    )
+      throw error;
+    entries = [];
+  }
+  if (upstream && !entries.some((entry) => entry.address === upstream.href))
+    entries.unshift(profile(upstream.href));
+  return entries;
+}
+
+async function readServerAddress(file) {
+  const [active] = await serverProfiles(file);
+  return active ? serverUrl(active.address) : null;
+}
+
+async function writeProfiles(file, entries) {
+  await writeFile(file + ".pending", JSON.stringify(entries), { mode: 0o600 });
   await rename(file + ".pending", file);
+}
+
+async function saveServerAddress(file, address, name, upstream) {
+  const entries = await serverProfiles(file, upstream);
+  const existing = entries.find((entry) => entry.address === address.href);
+  await writeProfiles(file, [
+    profile(address.href, name ?? existing?.name),
+    ...entries.filter((entry) => entry.address !== address.href),
+  ]);
+}
+
+// Removing a shortcut deliberately leaves the account session and media intact.
+async function forgetServer(file, value, upstream) {
+  if (!upstream || upstream.href === value)
+    throw new Error("Switch to another server first.");
+  const entries = await serverProfiles(file, upstream);
+  await writeProfiles(
+    file,
+    entries.filter((entry) => entry.address !== value),
+  );
+}
+
+async function resolveServerAddress(file, value) {
+  // Previously validated profiles can open downloaded media without a network.
+  const entries = await serverProfiles(file);
+  if (entries.some((entry) => entry.address === value)) return serverUrl(value);
+  return checkServerAddress(value);
 }
 
 async function checkServerAddress(value) {
@@ -81,4 +136,11 @@ async function checkServerAddress(value) {
   return address;
 }
 
-module.exports = { checkServerAddress, readServerAddress, saveServerAddress };
+module.exports = {
+  checkServerAddress,
+  readServerAddress,
+  saveServerAddress,
+  serverProfiles,
+  resolveServerAddress,
+  forgetServer,
+};
