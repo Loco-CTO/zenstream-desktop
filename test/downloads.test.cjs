@@ -107,6 +107,7 @@ test("downloads resume from disk and play with subtitles after restarting offlin
   assert.match(await subtitles.text(), /WEBVTT/);
   restored.checkpoint(id, 22, 90, false);
   assert.equal(restored.snapshot().entries[0].resumeAt, 22);
+  assert.equal(restored.snapshot().pendingSync, 1);
   await restored.setOffline(false);
   await until(() =>
     sync.some(
@@ -115,6 +116,7 @@ test("downloads resume from disk and play with subtitles after restarting offlin
         operation.payload.positionSeconds === 22,
     ),
   );
+  await until(() => restored.snapshot().pendingSync === 0);
   const saved = restored.store.find(restored.profile.scope, id);
   await rm(join(restored.store.folder(id, saved.root), "media"));
   assert.equal((await restored.local(new Request(entry.url))).status, 404);
@@ -126,6 +128,7 @@ test("downloads resume from disk and play with subtitles after restarting offlin
     200,
   );
   await restored.lock();
+  assert.equal(restored.snapshot().pendingSync, 0);
   assert.equal(restored.snapshot().entries.length, 0);
   assert.equal((await restored.local(new Request(entry.url))).status, 404);
 });

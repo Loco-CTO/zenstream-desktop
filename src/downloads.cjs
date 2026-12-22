@@ -215,6 +215,9 @@ class DesktopDownloads {
   snapshot() {
     return {
       profile: this.profile?.username ?? null,
+      pendingSync: this.profile
+        ? (this.store.get("sync:" + this.profile.scope, null)?.pending?.length ?? 0)
+        : 0,
       offline: this.offline,
       connected: this.connected,
       authenticated: this.authenticated,
@@ -1289,6 +1292,8 @@ class DesktopDownloads {
       const latest = this.store.get(key, state);
       latest.pending = latest.pending.filter((x) => !acknowledged.has(x.id));
       this.store.set(key, latest);
+      if (acknowledged.size && !this.stopped && this.profile?.scope === scope)
+        this.emit();
     } catch {
       // Preserve assigned operation identities for idempotent retries.
     } finally {
