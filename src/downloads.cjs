@@ -61,6 +61,13 @@ function itemSnapshot(item) {
   }
   return {
     itemId: item.Id,
+    libraryId: text(item.LibraryId),
+    libraryName: text(item.LibraryName),
+    originalTitle: text(item.OriginalTitle),
+    artist: text(item.AlbumArtist) || text(item.Artists?.[0]),
+    favorite: item.UserData?.IsFavorite === true,
+    following: item.UserData?.IsFollowing === true,
+    completed: item.UserData?.Played === true,
     title: text(item.Name) || "Untitled",
     type: item.Type,
     parentId: text(item.Type === "Episode" ? item.SeriesId : item.AlbumId),
@@ -134,6 +141,7 @@ class DesktopDownloads {
     this.modeKey = "offline:" + upstream.href;
     this.offline = Boolean(this.profile) && this.store.get(this.modeKey, false);
     this.quality = this.store.get("quality", "original");
+    this.probeFailures = 0;
     this.connected = false;
     this.authenticated = false;
     this.seriesController = new AbortController();
@@ -332,13 +340,35 @@ class DesktopDownloads {
     try {
       const { user } = await this.json("/api/auth/me", signal);
       const reconnecting = !this.connected || !this.authenticated;
-      this.connected = true;
       if (!user?.id) {
+        this.connected = true;
+        this.stopActive();
+        this.profile = null;
+        this.store.set(this.profileKey, null);
         this.authenticated = false;
         this.resetSeriesChecks();
         return;
       }
+      // Identity changes take effect even if capability discovery fails.
+      const previous = this.profile && JSON.parse(this.profile.scope);
+      if (previous && previous[1] !== user.id) {
+        this.running?.controller.abort();
+        this.preparing?.controller.abort();
+        this.syncController?.abort();
+        this.profile = null;
+        this.store.set(this.profileKey, null);
+        this.authenticated = false;
+        this.emit();
+      }
       const info = await this.json("/api/offline/capabilities", signal);
+      this.connected = true;
+      this.probeFailures = 0;
+      if (this.profile && info.serverInstanceId && info.serverInstanceId !== this.profile.serverId) {
+        this.stopActive();
+        this.profile = null;
+        this.store.set(this.profileKey, null);
+        this.authenticated = false;
+      }
       if (!info.enabled || !info.serverInstanceId) {
         this.authenticated = false;
         this.resetSeriesChecks();
@@ -376,7 +406,19 @@ class DesktopDownloads {
       void this.refreshSeries();
     } catch (error) {
       if (controller.signal.aborted) return;
-      this.connected = error instanceof HttpError;
+      // A lost session must not turn into an offline grant for the old account.
+      if (error instanceof HttpError && [401, 403].includes(error.status)) {
+        this.stopActive();
+        this.profile = null;
+        this.store.set(this.profileKey, null);
+        this.connected = true;
+      } else if (!this.profile) {
+        this.connected = error instanceof HttpError;
+      } else if (this.connected && ++this.probeFailures < 2) {
+        return;
+      } else {
+        this.connected = false;
+      }
       this.authenticated = false;
       this.resetSeriesChecks();
     } finally {
@@ -500,6 +542,7 @@ class DesktopDownloads {
       Id: episode.id,
       Type: "Episode",
       Name: episode.metadata?.title ?? episode.name,
+      LibraryId: episode.libraryId || follow.libraryId,
       SeriesId: follow.id,
       SeriesName: follow.title,
       ParentIndexNumber: episode.seasonNumber,
@@ -507,6 +550,8 @@ class DesktopDownloads {
       Overview: episode.metadata?.overview ?? episode.metadata?.description,
       ProductionYear: Number(episode.metadata?.year) || null,
       UserData: {
+        IsFavorite: episode.userState?.favorite,
+        IsFollowing: episode.userState?.following,
         Played: episode.userState?.played,
         PlaybackPositionTicks:
           Number(episode.userState?.positionSeconds) * 10_000_000,
@@ -876,6 +921,11 @@ class DesktopDownloads {
                 ...entry,
                 id: randomUUID(),
                 itemId: track.id,
+                libraryId: text(track.libraryId) || entry.libraryId,
+                originalTitle: text(track.metadata?.originalTitle),
+                artist: text(track.metadata?.albumArtist) || entry.artist,
+                completed: track.userState?.played === true,
+                favorite: track.userState?.favorite === true,
                 title:
                   text(track.name) || text(track.metadata?.title) || "Track",
                 parentId: entry.itemId,
@@ -1067,7 +1117,16 @@ class DesktopDownloads {
           : entry.type === "Audio"
             ? "audio/mp4"
             : "video/mp4";
+      // Only project display fields from the saved item. Never persist provider URLs.
+      const saved = Array.isArray(bundle.items)
+        ? bundle.items.find((item) => item?.id === entry.itemId)
+        : null;
       write({
+        libraryId: text(saved?.libraryId) || entry.libraryId,
+        libraryName: text(saved?.libraryName) || entry.libraryName,
+        overview: text(saved?.metadata?.overview, 6000) || entry.overview,
+        originalTitle: text(saved?.metadata?.originalTitle) || entry.originalTitle,
+        favorite: saved?.userState?.favorite ?? entry.favorite,
         status: "saved",
         attempts: 0,
         received: asset.sizeBytes,

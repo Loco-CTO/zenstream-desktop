@@ -304,10 +304,7 @@ async function launch() {
 
 function landingPage() {
   if (!upstream) return "/connect";
-  const initial = service?.snapshot();
-  return initial?.profile && (initial.offline || !initial.connected)
-    ? "/downloads"
-    : "/";
+  return "/";
 }
 
 const TITLE_BAR_HEIGHT = 28;

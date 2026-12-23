@@ -34,6 +34,67 @@ test("local byte ranges accept seeking and suffixes and reject malformed request
   assert.equal(byteRange("bytes=0-4,8-9", 50), null);
 });
 
+test("transient failures debounce, recovery restores the profile and rejection locks it", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-reachability-"));
+  let status = 200;
+  let account = "me";
+  let capabilities = 200;
+  const server = require("node:http").createServer((req, res) => {
+    res.writeHead(
+      req.url.includes("/auth/")
+        ? status
+        : capabilities === 200
+          ? status
+          : capabilities,
+      { "Content-Type": "application/json" },
+    );
+    res.end(
+      JSON.stringify(
+        req.url.includes("/auth/")
+          ? { user: { id: account, username: "Owner" } }
+          : { enabled: true, serverInstanceId: "server" },
+      ),
+    );
+  });
+  const origin = await listen(server);
+  const client = new DesktopDownloads({
+    directory,
+    origin,
+    upstream: new URL(origin),
+    changed() {},
+    cookies: { get: async () => [] },
+  });
+  t.after(async () => {
+    client.stop();
+    server.closeAllConnections();
+    server.close();
+    client.store.db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await client.probe();
+  assert.equal(client.snapshot().profile, "Owner");
+  status = 503;
+  await client.probe();
+  assert.equal(client.snapshot().connected, true);
+  await client.probe();
+  assert.equal(client.snapshot().connected, false);
+  assert.equal(client.snapshot().profile, "Owner");
+  status = 200;
+  await client.probe();
+  assert.equal(client.snapshot().authenticated, true);
+  account = "new-user";
+  capabilities = 503;
+  await client.probe();
+  assert.equal(client.snapshot().profile, null);
+  capabilities = 200;
+  await client.probe();
+  assert.equal(client.snapshot().authenticated, true);
+  status = 401;
+  await client.probe();
+  assert.equal(client.snapshot().profile, null);
+  assert.deepEqual(client.snapshot().entries, []);
+});
+
 test("downloads resume from disk and play with subtitles after restarting offline", async (context) => {
   const bytes = randomBytes(550_000);
   const { server, transfers, sync } = previewServer({
@@ -69,6 +130,9 @@ test("downloads resume from disk and play with subtitles after restarting offlin
   await desktop.enqueue({
     Id: "llama-drama",
     Name: "Llama Drama",
+    LibraryId: "shows",
+    OriginalTitle: "ラマ",
+    UserData: { IsFavorite: true },
     Type: "Episode",
     SeriesId: "caminandes",
     SeriesName: "Caminandes",
@@ -91,6 +155,9 @@ test("downloads resume from disk and play with subtitles after restarting offlin
   restored = new DesktopDownloads(settings);
   const snapshot = restored.snapshot();
   assert.equal(snapshot.offline, true);
+  assert.equal(snapshot.entries[0].libraryId, "shows");
+  assert.equal(snapshot.entries[0].originalTitle, "ラマ");
+  assert.equal(snapshot.entries[0].favorite, true);
   assert.equal(snapshot.entries.length, 1);
   const entry = snapshot.entries[0];
   assert.equal(entry.quality, "original");
