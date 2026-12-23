@@ -552,3 +552,24 @@ test("smart downloads skip watched episodes, refill in order and keep completed 
   await until(() => queued().length === 2);
   assert.deepEqual(queued(), ["3", "2"]);
 });
+
+test("offline lists retain downloaded tracks in playlist order and discard late identities", async () => {
+  const db = new Map();
+  const client = {
+    profile: {scope:"first"}, authenticated:true, emit() {},
+    store: {get: k => db.get(k), set: (k,v) => db.set(k,v),
+      list: () => ["1","2"].map(itemId => ({itemId, type:"Audio",status:"saved"}))},
+    json: async path => path.endsWith("following") ? {items:[{id:"1"}]} :
+      path.endsWith("playlists") ? {items:[{id:"p",name:"Mix",shareToken:"private"}]} :
+        {items:["2","3","1"].map(id => ({item:{id}}))}
+  };
+  await DesktopDownloads.prototype.refreshLists.call(client, true);
+  const saved = db.get("lists:first");
+  assert.deepEqual(saved.playlists[0].ids, ["2","1"]);
+  assert.equal(saved.playlists[0].shareToken, undefined);
+  assert.deepEqual(saved.watchlist, ["1"]);
+  client.json = async () => {client.profile.scope = "second"; return {items:[]}};
+  await DesktopDownloads.prototype.refreshLists.call(client, true);
+  assert.equal(db.size, 1);
+  assert.equal(db.get("lists:first"), saved);
+});

@@ -64,6 +64,8 @@ function itemSnapshot(item) {
     libraryId: text(item.LibraryId),
     libraryName: text(item.LibraryName),
     originalTitle: text(item.OriginalTitle),
+    artistId: text(item.ArtistId),
+    lastPlayedAt: text(item.UserData?.LastPlayedAt),
     artist: text(item.AlbumArtist) || text(item.Artists?.[0]),
     favorite: item.UserData?.IsFavorite === true,
     following: item.UserData?.IsFollowing === true,
@@ -246,6 +248,7 @@ class DesktopDownloads {
             title,
           }))
         : [],
+      lists: this.profile ? this.store.get("lists:" + this.profile.scope, null) : null,
       entries: this.store
         .list(this.profile?.scope)
         .map(({ root, files, assetId, selectionId, ...entry }) => ({
@@ -329,6 +332,64 @@ class DesktopDownloads {
     return response.json();
   }
 
+  // Scope the projection to the server, origin and user. Never store share tokens.
+  async refreshLists(force = false) {
+    const scope = this.profile?.scope;
+    if (!scope || !this.authenticated || this.offline || this.stopped) return;
+    const key = "lists:" + scope;
+    const old = this.store.get(key, null);
+    if (!force && Date.now() - old?.updated < 120000) return;
+    if (this.listRequest) {
+      if (force || this.listRequest.scope !== scope) this.refreshAgain = true;
+      return;
+    }
+    const entries = this.store.list(scope).filter(e => e.status === "saved");
+    if (!entries.length) return;
+    const controller = new AbortController();
+    this.listRequest = { controller, scope };
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]);
+    const allowed = new Set(entries.flatMap(e => [e.itemId, e.parentId, e.artistId]).filter(Boolean));
+    const valid = () => !signal.aborted && !this.stopped && this.authenticated &&
+      !this.offline && this.profile?.scope === scope;
+    try {
+      const next = { ...old, updated: Date.now() };
+      try {
+        const { items } = await this.json("/api/catalog/following", signal);
+        next.watchlist = items.map(i => i.id).filter(id => allowed.has(id));
+      } catch {
+        // Older servers may lack this endpoint. Keep their last successful snapshot.
+      }
+      if (!valid()) return;
+      this.store.set(key, next);
+      if (entries.some(e => e.type === "Audio")) {
+        const { items } = await this.json("/api/account/playlists", signal);
+        const playlists = [];
+        for (const list of items) {
+          if (!valid()) return;
+          const cached = old?.playlists?.find(p => p.id === list.id);
+          const data = !force && list.updatedAt && cached?.revision === list.updatedAt
+            ? cached.ids
+            : (await this.json("/api/account/playlists/" + encodeURIComponent(list.id), signal))
+                .items.map(row => row.item.id);
+          const ids = data.filter(id => allowed.has(id));
+          if (ids.length) playlists.push({ id: text(list.id), name: text(list.name),
+            revision: list.updatedAt, ids });
+        }
+        if (!valid()) return;
+        this.store.set(key, { ...next, playlists });
+      }
+    } catch {
+      // Preserve the previous complete playlist set on partial reads.
+    } finally {
+      this.listRequest = null;
+      if (valid()) this.emit();
+      if (this.refreshAgain) {
+        this.refreshAgain = false;
+        void this.refreshLists(true);
+      }
+    }
+  }
+
   async probe() {
     if (this.stopped || this.offline || this.probeController) return;
     const controller = new AbortController();
@@ -402,6 +463,7 @@ class DesktopDownloads {
         : null;
       this.authenticated = true;
       this.store.set(this.profileKey, this.profile);
+      void this.refreshLists(reconnecting);
       void this.sync();
       void this.refreshSeries();
     } catch (error) {
@@ -801,6 +863,7 @@ class DesktopDownloads {
   }
 
   stopActive() {
+    this.listRequest?.controller.abort();
     this.running?.controller.abort();
     this.preparing?.controller.abort();
     this.probeController?.abort();
@@ -1126,6 +1189,8 @@ class DesktopDownloads {
         libraryName: text(saved?.libraryName) || entry.libraryName,
         overview: text(saved?.metadata?.overview, 6000) || entry.overview,
         originalTitle: text(saved?.metadata?.originalTitle) || entry.originalTitle,
+        artistId: text(saved?.artistId) || entry.artistId,
+        following: saved?.userState?.following ?? entry.following,
         favorite: saved?.userState?.favorite ?? entry.favorite,
         status: "saved",
         attempts: 0,
@@ -1135,6 +1200,7 @@ class DesktopDownloads {
         duration: asset.durationSeconds ?? 0,
         mime,
       });
+      void this.refreshLists(true);
     } catch (error) {
       if (signal.aborted) return;
       const attempts = entry.attempts ?? 0;
@@ -1259,6 +1325,7 @@ class DesktopDownloads {
     }
     const next = {
       ...entry,
+      lastPlayedAt: new Date().toISOString(),
       resumeAt: complete ? 0 : Math.min(position, duration),
       completed: complete === true,
     };

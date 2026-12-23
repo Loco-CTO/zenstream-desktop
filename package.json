@@ -20,5 +20,10 @@
     "electron-updater": "6.8.11"
   },
   "description": "ZenStream desktop media player",
-  "author": "Loco-CTO"
+  "author": "Loco-CTO",
+  "overrides": {
+    "electron-updater": {
+      "semver": "7.8.6"
+    }
+  }
 }
