@@ -1,5 +1,6 @@
 {
   "name": "zenstream-desktop",
+  "homepage": "https://zenstream.dev/download/desktop/",
   "version": "1.13.0",
   "private": true,
   "license": "AGPL-3.0-or-later",

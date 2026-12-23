@@ -138,4 +138,4 @@ jobs:
           flags=()
           if [[ "$TAG" == *-rc.* ]]; then flags+=(--prerelease); fi
           gh release create "$TAG" --draft --target "$GITHUB_SHA" "${flags[@]}" \
-            --title "ZenStream Desktop $TAG" --notes "Web $WEB ($SHA). Desktop $GITHUB_SHA." files/*
+            --title "ZenStream Desktop $TAG" --notes "Web $WEB ($SHA). Desktop $GITHUB_SHA. [Downloads and release notes](https://zenstream.dev/download/desktop/#$TAG) | [Documentation](https://zenstream.dev/docs/desktop/)" files/*
