@@ -2,7 +2,7 @@
 
 ## Select the Web revision
 
-The [Desktop workflow](../.github/workflows/desktop.yml) runs against Web main on pushes and pull requests. During initial integration, the Desktop repository variable `BOOTSTRAP_WEB_SHA` supplies a compatible commit only while main lacks the Desktop bridge. Release builds always resolve published tags.
+The [Desktop workflow](../.github/workflows/desktop.yml) runs against Web main on pushes and pull requests. During initial integration, the Desktop repository variable `BOOTSTRAP_WEB_SHA` supplies a compatible commit only while main lacks the Desktop bridge. Automated release builds resolve published tags.
 
 The [release resolver](../scripts/resolve-release.cjs) checks the newest stable Web release and any newer preview hourly. Web can also send a `web-published` event when its optional `DESKTOP_DISPATCH_TOKEN` secret has contents write access scoped to Desktop. Tags without Desktop support and existing Desktop drafts or releases are skipped.
 
@@ -12,6 +12,8 @@ The [release resolver](../scripts/resolve-release.cjs) checks the newest stable 
 2. For a host-only patch, choose a published `web_tag` and supply a distinct `desktop_version` without the leading v. Keep the same major, minor and release channel. The default Web tag for manual runs is the latest stable release.
 3. Compare both commits in `renderer-build.json` with the intended Web and Desktop revisions. Verify the installer, blockmap and update metadata belong to the same build. The verification job checks the installer SHA-512 digest.
 4. Review the draft and release notes. Link companion changes and describe upgrade requirements. Mark RC builds as prereleases. Publish only after checking the intended channel.
+
+For coordinated Preview staging, the repository owner can dispatch **Desktop** on `main` before the Web RC is public. First verify the Web draft's `release-verification.txt` and its sealed `release-manifest.json`. Supply the RC `web_tag`, sealed `web_draft_sha`, and `web_draft_digest` together. The workflow checks the live Web candidate ref, package version, and both registry references. It uses the regular signing environment and creates an unpublished Desktop draft. Leave `desktop_version` and `verify_only` unset for this path. Publish the matching Web RC and confirm its Preview ref before publishing Desktop.
 
 ## Signing and updates
 

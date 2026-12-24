@@ -19,6 +19,12 @@ on:
       desktop_version:
         description: Optional host patch version without v
         type: string
+      web_draft_sha:
+        description: Exact Web Preview candidate commit from the reviewed draft seal
+        type: string
+      web_draft_digest:
+        description: Staged Web image digest from the reviewed draft manifest
+        type: string
 permissions:
   contents: read
 jobs:
@@ -39,6 +45,9 @@ jobs:
           WEB_TAG: ${{ inputs.web_tag || github.event.client_payload.tag }}
           WEB_SHA: ${{ github.event.client_payload.sha }}
           DESKTOP_VERSION: ${{ inputs.desktop_version }}
+          DESKTOP_REPO_OWNER: ${{ github.repository_owner }}
+          WEB_DRAFT_SHA: ${{ inputs.web_draft_sha }}
+          WEB_DRAFT_DIGEST: ${{ inputs.web_draft_digest }}
         run: node scripts/resolve-release.cjs
   windows:
     needs: resolve

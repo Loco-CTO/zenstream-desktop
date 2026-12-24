@@ -109,7 +109,7 @@ For faster local packaging, use `npm run dist:win -- --dir` before the smoke tes
 
 [Desktop releases](https://zenstream.dev/download/desktop/) follow the Web and Orchestrator compatibility line. The first public Windows release is planned for **v1.13.0**. Earlier Desktop builds were for testing.
 
-The [Desktop workflow](.github/workflows/desktop.yml) prepares a draft from a compatible published Web tag. Maintainers review the assets before publication. See [Windows releases](docs/releases.md) for details.
+The [Desktop workflow](.github/workflows/desktop.yml) prepares a draft from a compatible published Web tag or an owner-reviewed Web Preview candidate. Maintainers review the assets before publication. See [Windows releases](docs/releases.md) for details.
 
 ## License
 
