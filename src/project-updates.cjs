@@ -138,6 +138,16 @@ function projectUpdates({
           ...policy(),
           version: candidate.version,
         });
+        const checkpointKey = `desktop-verified-update-${preferences.channel}`;
+        const newestSeen = store.get(checkpointKey, null);
+        if (
+          typeof newestSeen === "string" &&
+          isNewerVersion(newestSeen, candidate.version)
+        )
+          throw new Error(
+            "The update feed returned an older release than the last verified release.",
+          );
+        store.set(checkpointKey, candidate.version);
         verifiedEnvelope = { manifestBytes, signature };
         release = candidate;
       }

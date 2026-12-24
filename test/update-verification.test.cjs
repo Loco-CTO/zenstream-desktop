@@ -330,10 +330,15 @@ test("persists channel and waits for separate user actions to download and insta
   assert.equal(projectUpdates(options).snapshot().startup, false);
   assert.equal(projectUpdates(options).snapshot().channel, "preview");
   assert.equal((await updates.check()).status, "available");
+  assert.equal(values.get("desktop-verified-update-preview"), manifest.version);
   assert.equal(downloads, 0);
   assert.equal((await updates.download()).status, "ready");
   assert.equal(installs, 0);
   assert.equal((await updates.apply()).status, "installing");
   assert.equal((await updates.apply()).status, "installing");
   assert.equal(installs, 1);
+  const reopened = projectUpdates(options);
+  assert.equal(reopened.snapshot().status, "install-failed");
+  values.set("desktop-verified-update-preview", "1.13.0-rc.3");
+  assert.equal((await reopened.check()).status, "check-failed");
 });
