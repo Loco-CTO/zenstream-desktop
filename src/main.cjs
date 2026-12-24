@@ -26,6 +26,8 @@ const { DownloadStore } = require("./store.cjs");
 const { createTaskbarPlayback } = require("./taskbar-playback.cjs");
 const { installPictureInPicture } = require("./picture-in-picture.cjs");
 const { createAppScaling } = require("./app-scaling.cjs");
+const { projectUpdates } = require("./project-updates.cjs");
+const projectUpdateTrust = require("./update-trust.cjs");
 const {
   serverProfiles,
   forgetServer,
@@ -57,6 +59,7 @@ let gateway;
 let service;
 let upstream;
 let store;
+let desktopUpdates;
 let addressFile;
 let switching = false;
 let folderPending = false,
@@ -135,6 +138,21 @@ async function startWeb(directory, orchestrator) {
 }
 
 function installBridge() {
+  for (const method of [
+    "snapshot",
+    "configure",
+    "check",
+    "download",
+    "cancel",
+    "apply",
+  ]) {
+    ipcMain.handle("desktop-updates:" + method, (event, value) => {
+      verify(event);
+      return method === "configure"
+        ? desktopUpdates.configure(value)
+        : desktopUpdates[method]();
+    });
+  }
   const methods = {
     preferences: (patch) => background.preferences(patch),
     storage: (patch) => service?.updateStorage(patch),
@@ -266,10 +284,13 @@ async function launch() {
   const preferred =
     Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 0;
   const directory = resolve(
-    app.isPackaged ? join(process.resourcesPath, "web") :
-      process.env.ZENSTREAM_WEB_DIR || join(app.getAppPath(), "..", "zenstream"),
+    app.isPackaged
+      ? join(process.resourcesPath, "web")
+      : process.env.ZENSTREAM_WEB_DIR ||
+          join(app.getAppPath(), "..", "zenstream"),
   );
-  const development = !app.isPackaged && !existsSync(join(directory, "server.js"));
+  const development =
+    !app.isPackaged && !existsSync(join(directory, "server.js"));
   const startGateway = (fallbackPort) =>
     createGateway(
       () => upstream,
@@ -297,17 +318,50 @@ async function launch() {
     icon: windowIcon,
     getWindow: () => window,
   });
+  desktopUpdates = projectUpdates({
+    store,
+    directory: profileDirectory,
+    trust: projectUpdateTrust,
+    installedVersion: app.getVersion(),
+    arch: process.arch,
+    install:
+      process.platform === "win32" && app.isPackaged
+        ? async (installer) => {
+            if (service?.moving || switching || folderPending)
+              throw new Error("Wait for storage or server changes to finish.");
+            await new Promise((resolve, reject) => {
+              const child = spawn(
+                installer,
+                ["--updated", "--force-run", "/S"],
+                {
+                  detached: true,
+                  stdio: "ignore",
+                  windowsHide: true,
+                },
+              );
+              child.once("error", reject);
+              child.once("spawn", () => {
+                child.unref();
+                resolve();
+              });
+            });
+            app.quit();
+          }
+        : undefined,
+  });
   installBridge();
   await openWindow(initial);
-  require("./updates.cjs").startUpdates(app);
+  const { channel, startup, canInstall, status } = desktopUpdates.snapshot();
+  if (canInstall) {
+    if (startup && status !== "install-failed") void desktopUpdates.check();
+  } else if (channel === "stable") {
+    require("./updates.cjs").startUpdates(app, { startup });
+  }
 }
 
 function landingPage() {
   if (!upstream) return "/connect";
-  const initial = service?.snapshot();
-  return initial?.profile && (initial.offline || !initial.connected)
-    ? "/downloads"
-    : "/";
+  return "/";
 }
 
 const TITLE_BAR_HEIGHT = 28;
@@ -348,10 +402,11 @@ async function openWindow(address) {
       sandbox: true,
       preload: join(__dirname, "preload.cjs"),
       additionalArguments: [
-        "--zenstream-build=" + JSON.stringify({
-          ...require("../package.json").rendererBuild,
-          desktopVersion: app.getVersion(),
-        }),
+        "--zenstream-build=" +
+          JSON.stringify({
+            ...require("../package.json").rendererBuild,
+            desktopVersion: app.getVersion(),
+          }),
       ],
     },
   });

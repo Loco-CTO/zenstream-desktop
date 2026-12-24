@@ -4,12 +4,12 @@
   </a>
   <h1 align="center">ZenStream Desktop</h1>
   <p align="center">
-    A Windows client for <a href="https://github.com/Loco-CTO/zenstream">ZenStream</a> with offline playback and native media controls.
+    A Windows client for <a href="https://zenstream.dev/">ZenStream</a> with offline playback and native media controls.
     <br />
     <br />
     <a href="https://github.com/Loco-CTO/zenstream-desktop/issues">Submit Issues</a>
     ·
-    <a href="https://github.com/Loco-CTO/zenstream-desktop/releases">Releases</a>
+    <a href="https://zenstream.dev/download/desktop/">Releases</a> · <a href="https://zenstream.dev/docs/">Documentation</a>
   </p>
 </div>
 
@@ -52,7 +52,7 @@ Enter your Orchestrator address the first time you open Desktop. Choose **Change
 ## Quick start
 
 1. Start [ZenStream Orchestrator](https://github.com/Loco-CTO/zenstream-orchestrator#quick-start) or get the address of an existing server.
-2. When a Windows x64 installer is available, download it from [Desktop releases](https://github.com/Loco-CTO/zenstream-desktop/releases). For an unreleased build, follow the source setup below.
+2. When a Windows x64 installer is available, download it from [Desktop releases](https://zenstream.dev/download/desktop/). For an unreleased build, follow the source setup below.
 3. Open Desktop, enter the server address, select **Connect** and sign in.
 4. Play a video or music track. Press **Shift + ?** with the player focused to see the available shortcuts.
 5. To watch offline, select **Download** on a title and wait for it to appear in **Downloads → Saved**.
@@ -107,7 +107,7 @@ For faster local packaging, use `npm run dist:win -- --dir` before the smoke tes
 
 ## Releases
 
-[Desktop releases](https://github.com/Loco-CTO/zenstream-desktop/releases) follow the Web and Orchestrator compatibility line. The first public Windows release is planned for **v1.13.0**. Earlier Desktop builds were for testing.
+[Desktop releases](https://zenstream.dev/download/desktop/) follow the Web and Orchestrator compatibility line. The first public Windows release is planned for **v1.13.0**. Earlier Desktop builds were for testing.
 
 The [Desktop workflow](.github/workflows/desktop.yml) prepares a draft from a compatible published Web tag. Maintainers review the assets before publication. See [Windows releases](docs/releases.md) for details.
 

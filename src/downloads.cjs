@@ -16,6 +16,16 @@ const idPattern = /^[a-f0-9-]{36}$/i;
 const sessionCookie =
   /^(?:__Host-zenstream-session|zenstream-session(?:-[a-z0-9-]+)?)$/i;
 
+function fileStamp(data) {
+  return [data.dev, data.ino, data.size, data.mtimeNs, data.ctimeNs].join(":");
+}
+
+async function hashMedia(path, signal) {
+  const hash = createHash("sha256");
+  for await (const bytes of createReadStream(path, { signal })) hash.update(bytes);
+  return hash.digest("hex");
+}
+
 class HttpError extends Error {
   constructor(status) {
     super("Orchestrator returned " + status);
@@ -61,10 +71,22 @@ function itemSnapshot(item) {
   }
   return {
     itemId: item.Id,
+    libraryId: text(item.LibraryId),
+    libraryName: text(item.LibraryName),
+    originalTitle: text(item.OriginalTitle),
+    artistId: text(item.ArtistId),
+    lastPlayedAt: text(item.UserData?.LastPlayedAt),
+    artist: text(item.AlbumArtist) || text(item.Artists?.[0]),
+    favorite: item.UserData?.IsFavorite === true,
+    following: item.UserData?.IsFollowing === true,
+    completed: item.UserData?.Played === true,
     title: text(item.Name) || "Untitled",
     type: item.Type,
     parentId: text(item.Type === "Episode" ? item.SeriesId : item.AlbumId),
     parentTitle: text(item.Type === "Episode" ? item.SeriesName : item.Album),
+    seasonId: text(item.SeasonId),
+    seasonName: text(item.SeasonName),
+    disc: Number.isSafeInteger(item.DiscNumber) ? item.DiscNumber : undefined,
     season: Number.isSafeInteger(item.ParentIndexNumber)
       ? item.ParentIndexNumber
       : null,
@@ -85,6 +107,61 @@ function belongsToSeries(entry, follow) {
     entry.type === "Episode" &&
     (entry.parentId === follow.id || follow.seen?.includes(entry.itemId))
   );
+}
+
+function displayDetails(item) {
+  if (!item) return {};
+  const metadata = item.metadata ?? {};
+  const releaseDate = text(metadata.date) || text(metadata.releaseDate);
+  const year = [metadata.year, releaseDate]
+    .map((value) => /^(\d{4})/.exec(String(value ?? "")))
+    .find(Boolean);
+  const genres = metadata.genres ?? metadata.tags;
+  const duration = [item.durationSeconds, metadata.durationSeconds, metadata.runtimeMinutes * 60]
+    .find((seconds) => Number.isFinite(seconds) && seconds > 0);
+  return {
+    ...(year ? { year: Number(year[1]) } : {}),
+    ...(releaseDate ? { releaseDate } : {}),
+    ...(duration ? { duration } : {}),
+    ...(Array.isArray(genres) ? { genres: genres.slice(0, 50).map((genre) => text(genre)).filter(Boolean) } : {}),
+    ...(metadata.officialRating || metadata.certification
+      ? { officialRating: text(metadata.officialRating) || text(metadata.certification) } : {}),
+    ...(Number.isFinite(metadata.communityRating) ? { communityRating: metadata.communityRating } : {}),
+  };
+}
+
+function catalogueContext(entry, bundle) {
+  const items = Array.isArray(bundle.items) ? bundle.items : [];
+  const saved = items.find((item) => item?.id === entry.itemId);
+  const parentId = text(entry.type === "Episode" ? saved?.seriesId : saved?.albumId) || entry.parentId;
+  const seasonId = text(saved?.seasonId) || entry.seasonId;
+  const parent = items.find((item) => item?.id === parentId);
+  const season = items.find((item) => item?.id === seasonId);
+  const parentMetadata = parent?.metadata;
+  return {
+    ...displayDetails(saved),
+    title: text(saved?.name) || entry.title,
+    libraryId: text(saved?.libraryId) || entry.libraryId,
+    libraryName: text(saved?.libraryName) || entry.libraryName,
+    parentId,
+    parentTitle: text(parent?.name) || text(saved?.seriesName) || text(saved?.metadata?.album) || entry.parentTitle,
+    parentOverview: text(parentMetadata?.overview, 6000) || entry.parentOverview,
+    parentYear: displayDetails(parent).year ?? saved?.seriesProductionYear ?? entry.parentYear,
+    parentDetails: { ...entry.parentDetails, ...displayDetails(parent) },
+    seasonId,
+    seasonName: text(season?.name) || entry.seasonName,
+    season: saved?.seasonNumber ?? entry.season,
+    index: (entry.type === "Audio" ? saved?.trackNumber : saved?.episodeNumber) ?? entry.index,
+    disc: saved?.discNumber ?? entry.disc,
+    originalTitle: text(saved?.metadata?.originalTitle) || entry.originalTitle,
+    overview: text(saved?.metadata?.overview, 6000) || entry.overview,
+    artistId: text(saved?.artistId) || entry.artistId,
+    artist: text(saved?.metadata?.albumArtist) || entry.artist,
+    following: saved?.userState?.following ?? entry.following,
+    favorite: saved?.userState?.favorite ?? entry.favorite,
+    catalogueSaved: Boolean(saved) &&
+      (entry.type !== "Episode" || Boolean(parent && season)),
+  };
 }
 
 class CapacityError extends Error {}
@@ -134,6 +211,7 @@ class DesktopDownloads {
     this.modeKey = "offline:" + upstream.href;
     this.offline = Boolean(this.profile) && this.store.get(this.modeKey, false);
     this.quality = this.store.get("quality", "original");
+    this.probeFailures = 0;
     this.connected = false;
     this.authenticated = false;
     this.seriesController = new AbortController();
@@ -215,8 +293,15 @@ class DesktopDownloads {
   snapshot() {
     return {
       profile: this.profile?.username ?? null,
+      accountId: this.profile?.accountId,
+      pendingSync: this.profile
+        ? (this.store.get("sync:" + this.profile.scope, null)?.pending?.length ?? 0)
+        : 0,
       offline: this.offline,
       connected: this.connected,
+      unavailable: this.probeFailures >= 2,
+      serverAvailable: this.serverAvailable === true,
+      reconnectIssue: this.reconnectIssue ?? null,
       authenticated: this.authenticated,
       quality: this.quality,
       storage: {
@@ -235,12 +320,25 @@ class DesktopDownloads {
             title,
           }))
         : [],
+      lists: this.profile ? this.store.get("lists:" + this.profile.scope, null) : null,
       entries: this.store
         .list(this.profile?.scope)
-        .map(({ root, files, assetId, selectionId, ...entry }) => ({
+        .map(({ root, files, assetId, selectionId, verifiedStamp, ...entry }) => ({
           ...entry,
+          bytesPerSecond:
+            entry.status === "downloading" &&
+            this.running?.id === entry.id &&
+            performance.now() - this.running.rateAt < 5000
+              ? this.running.bytesPerSecond
+              : undefined,
           url: files?.media ? mediaUrl(entry.id, "media") : null,
           artwork: files?.artwork ? mediaUrl(entry.id, "artwork") : null,
+          backdrop: files?.images?.backdrop
+            ? mediaUrl(entry.id, "backdrop")
+            : files?.artworkIsBackdrop ? mediaUrl(entry.id, "artwork") : null,
+          parentArtwork: files?.images?.["parent-artwork"] ? mediaUrl(entry.id, "parent-artwork") : null,
+          parentBackdrop: files?.images?.["parent-backdrop"] ? mediaUrl(entry.id, "parent-backdrop") : null,
+          seasonArtwork: files?.images?.["season-artwork"] ? mediaUrl(entry.id, "season-artwork") : null,
           subtitles: (files?.media ? (files.subtitles ?? []) : []).map(
             ({ name, ...track }) => ({
               ...track,
@@ -257,7 +355,11 @@ class DesktopDownloads {
 
   start() {
     this.timer = setInterval(() => {
-      void this.probe();
+      if (!this.offline) void this.probe();
+      else if (Date.now() >= (this.nextAvailability ?? 0)) {
+        this.nextAvailability = Date.now() + 60000;
+        void this.checkAvailability();
+      }
     }, 8000);
     this.pump();
   }
@@ -269,7 +371,9 @@ class DesktopDownloads {
   }
 
   async fetch(resource, options = {}) {
-    if (this.offline) throw new Error("ZenStream is offline.");
+    if (this.offline && !(options.signal === this.reconnectSignal && this.reconnectSignal &&
+        ["/api/auth/me", "/api/offline/capabilities"].includes(resource) && options.method === "GET"))
+      throw new Error("ZenStream is offline.");
     if (!resource.startsWith("/api/"))
       throw new Error("Invalid download address.");
     const url = new URL(this.upstream.origin);
@@ -318,24 +422,184 @@ class DesktopDownloads {
     return response.json();
   }
 
-  async probe() {
-    if (this.stopped || this.offline || this.probeController) return;
+  // Scope the projection to the server, origin and user. Never store share tokens.
+  async refreshLists(force = false) {
+    const scope = this.profile?.scope;
+    if (!scope || !this.authenticated || this.offline || this.stopped) return;
+    const key = "lists:" + scope;
+    const old = this.store.get(key, null);
+    if (!force && Date.now() - old?.updated < 120000) return;
+    if (this.listRequest) {
+      if (force || this.listRequest.scope !== scope) this.refreshAgain = true;
+      return;
+    }
+    const entries = this.store.list(scope).filter(e => e.status === "saved");
+    if (!entries.length) return;
+    const controller = new AbortController();
+    this.listRequest = { controller, scope };
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]);
+    const allowed = new Set(entries.flatMap(e => [e.itemId, e.parentId, e.artistId]).filter(Boolean));
+    const valid = () => !signal.aborted && !this.stopped && this.authenticated &&
+      !this.offline && this.profile?.scope === scope;
+    try {
+      const next = { ...old, updated: Date.now() };
+      const libraryIds = new Set(entries.map(e => e.libraryId).filter(Boolean));
+      if (libraryIds.size) {
+        try {
+          const { libraries } = await this.json("/api/catalog/libraries", signal);
+          if (!valid()) return;
+          if (Array.isArray(libraries)) next.libraries = libraries
+            .filter(l => libraryIds.has(l.id))
+            .map(l => ({ id: l.id, name: text(l.name), type: text(l.type) }));
+        } catch { /* Retain the last verified library order on older servers. */ }
+      }
+      if (entries.some(e => e.type === "Episode")) {
+        try {
+          const { nextUp } = await this.json("/api/catalog/home?section=nextUp&view=card&limit=18", signal);
+          if (!valid()) return;
+          if (Array.isArray(nextUp)) next.nextUp = nextUp.map(i => i.id).filter(id => allowed.has(id));
+        } catch { /* Never substitute arbitrary downloaded episodes. */ }
+      }
+      if (!valid()) return;
+      try {
+        const { items } = await this.json("/api/catalog/following", signal);
+        next.watchlist = items.map(i => i.id).filter(id => allowed.has(id));
+      } catch {
+        // Older servers may lack this endpoint. Keep their last successful snapshot.
+      }
+      if (!valid()) return;
+      this.store.set(key, next);
+      // Repair older saved rows without touching their media or playback progress.
+      for (const entry of entries.filter((item) => !item.catalogueSaved && item.type === "Episode").slice(0, 3)) {
+        if (!valid() || this.moving) break;
+        try {
+          const bundle = entry.assetId
+            ? await this.json("/api/offline/assets/" + encodeURIComponent(entry.assetId) + "/bundle", signal)
+            : null;
+          if (!bundle || !valid() || this.moving) continue;
+          const context = catalogueContext(entry, bundle);
+          if (!context.catalogueSaved) continue;
+          context.libraryName = next.libraries?.find((library) => library.id === context.libraryId)?.name
+            || context.libraryName;
+          // Use a copy so checkpoints written during artwork requests are retained.
+          const repair = { ...entry, ...context };
+          const files = await this.attachments(
+            this.store.folder(entry.id, entry.root), repair, bundle, signal,
+            entry.total, entry.total, true,
+          );
+          const current = this.store.find(scope, entry.id);
+          if (valid() && current?.status === "saved" && current.root === entry.root && current.assetId === entry.assetId) {
+            this.store.write(scope, { ...current, ...context, files, attachmentBytes: repair.attachmentBytes,
+              following: current.following, favorite: current.favorite });
+          }
+        } catch {
+          // Legacy servers can expire prepared assets. Keep their complete local media.
+        }
+      }
+      if (entries.some(e => e.type === "Audio")) {
+        const { items } = await this.json("/api/account/playlists", signal);
+        const playlists = [];
+        for (const list of items) {
+          if (!valid()) return;
+          const cached = old?.playlists?.find(p => p.id === list.id);
+          const data = !force && list.updatedAt && cached?.revision === list.updatedAt
+            ? cached.ids
+            : (await this.json("/api/account/playlists/" + encodeURIComponent(list.id), signal))
+                .items.map(row => row.item.id);
+          const ids = data.filter(id => allowed.has(id));
+          if (ids.length) playlists.push({ id: text(list.id), name: text(list.name),
+            revision: list.updatedAt, ids });
+        }
+        if (!valid()) return;
+        this.store.set(key, { ...next, playlists });
+      }
+    } catch {
+      // Preserve the previous complete playlist set on partial reads.
+    } finally {
+      this.listRequest = null;
+      if (valid()) this.emit();
+      if (this.refreshAgain) {
+        this.refreshAgain = false;
+        void this.refreshLists(true);
+      }
+    }
+  }
+
+  async checkAvailability() {
+    // No cookies, redirects or account data during deliberate offline use.
+    const profile = this.profile;
+    if (!profile || !this.offline || this.stopped) return;
+    const url = new URL(this.upstream.origin);
+    url.pathname = this.upstream.pathname.replace(/\/$/, "") + "/api/auth/me";
+    let available = false;
+    try {
+      const result = await fetch(url, { redirect: "error", credentials: "omit", signal: AbortSignal.timeout(3500) });
+      available = result.ok || result.status === 401 || result.status === 403;
+      await result.body?.cancel();
+    } catch {}
+    if (!this.stopped && this.offline && this.profile === profile && this.serverAvailable !== available) {
+      this.serverAvailable = available;
+      this.emit();
+    }
+  }
+
+  async probe(reconnect = false) {
+    if (this.stopped || (this.offline && !reconnect) || this.probeController) return;
     const controller = new AbortController();
     this.probeController = controller;
     const signal = AbortSignal.any([
       controller.signal,
       AbortSignal.timeout(3500),
     ]);
+    if (reconnect) this.reconnectSignal = signal;
     try {
       const { user } = await this.json("/api/auth/me", signal);
+      signal.throwIfAborted();
+      if (reconnect && (!user?.id || user.id !== JSON.parse(this.profile.scope)[1])) {
+        this.reconnectIssue = "authentication";
+        return;
+      }
       const reconnecting = !this.connected || !this.authenticated;
-      this.connected = true;
       if (!user?.id) {
+        this.connected = true;
+        this.stopActive();
+        this.profile = null;
+        this.store.set(this.profileKey, null);
         this.authenticated = false;
         this.resetSeriesChecks();
         return;
       }
+      // Identity changes take effect even if capability discovery fails.
+      const previous = this.profile && JSON.parse(this.profile.scope);
+      if (previous && previous[1] !== user.id) {
+        this.running?.controller.abort();
+        this.preparing?.controller.abort();
+        this.syncController?.abort();
+        this.profile = null;
+        this.store.set(this.profileKey, null);
+        this.authenticated = false;
+        this.emit();
+      }
       const info = await this.json("/api/offline/capabilities", signal);
+      signal.throwIfAborted();
+      if (reconnect) {
+        if (!info.enabled || !info.serverInstanceId || info.serverInstanceId !== this.profile?.serverId) {
+          this.reconnectIssue = "identity";
+          return;
+        }
+        this.store.set(this.modeKey, false);
+        this.offline = false;
+        this.reconnectIssue = null;
+        this.serverAvailable = false;
+      }
+      this.connected = true;
+      this.probeFailures = 0;
+      if (this.profile && info.serverInstanceId && info.serverInstanceId !== this.profile.serverId) {
+        this.stopActive();
+        this.profile = null;
+        this.store.set(this.profileKey, null);
+        this.authenticated = false;
+      }
       if (!info.enabled || !info.serverInstanceId) {
         this.authenticated = false;
         this.resetSeriesChecks();
@@ -360,6 +624,7 @@ class DesktopDownloads {
       }
       this.profile = {
         scope,
+        accountId: user.id,
         username: user.username || "ZenStream",
         serverId: info.serverInstanceId,
       };
@@ -369,14 +634,33 @@ class DesktopDownloads {
         : null;
       this.authenticated = true;
       this.store.set(this.profileKey, this.profile);
+      void this.refreshLists(reconnecting);
       void this.sync();
       void this.refreshSeries();
     } catch (error) {
       if (controller.signal.aborted) return;
-      this.connected = error instanceof HttpError;
+      if (reconnect && this.offline) {
+        this.reconnectIssue = error instanceof HttpError && [401, 403].includes(error.status)
+          ? "authentication" : "unavailable";
+        return;
+      }
+      // A lost session must not turn into an offline grant for the old account.
+      if (error instanceof HttpError && [401, 403].includes(error.status)) {
+        this.stopActive();
+        this.profile = null;
+        this.store.set(this.profileKey, null);
+        this.connected = true;
+      } else if (!this.profile) {
+        this.connected = error instanceof HttpError;
+      } else if (++this.probeFailures < 2) {
+        return;
+      } else {
+        this.connected = false;
+      }
       this.authenticated = false;
       this.resetSeriesChecks();
     } finally {
+      this.reconnectSignal = null;
       this.probeController = null;
       this.emit();
       this.pump();
@@ -497,6 +781,7 @@ class DesktopDownloads {
       Id: episode.id,
       Type: "Episode",
       Name: episode.metadata?.title ?? episode.name,
+      LibraryId: episode.libraryId || follow.libraryId,
       SeriesId: follow.id,
       SeriesName: follow.title,
       ParentIndexNumber: episode.seasonNumber,
@@ -504,6 +789,8 @@ class DesktopDownloads {
       Overview: episode.metadata?.overview ?? episode.metadata?.description,
       ProductionYear: Number(episode.metadata?.year) || null,
       UserData: {
+        IsFavorite: episode.userState?.favorite,
+        IsFollowing: episode.userState?.following,
         Played: episode.userState?.played,
         PlaybackPositionTicks:
           Number(episode.userState?.positionSeconds) * 10_000_000,
@@ -716,14 +1003,17 @@ class DesktopDownloads {
   }
 
   async setOffline(enabled) {
-    this.offline = enabled === true;
-    this.store.set(this.modeKey, this.offline);
-    if (this.offline) {
-      this.onOffline();
-      this.stopActive();
-    }
+    if (enabled !== true) return this.probe(this.offline);
+    if (!this.profile || this.offline) return;
+    this.offline = true;
+    this.authenticated = false;
+    this.connected = false;
+    this.serverAvailable = false;
+    this.reconnectIssue = null;
+    this.store.set(this.modeKey, true);
+    this.onOffline();
+    this.stopActive();
     this.emit();
-    if (!this.offline) await this.probe();
   }
 
   async lock() {
@@ -753,6 +1043,7 @@ class DesktopDownloads {
   }
 
   stopActive() {
+    this.listRequest?.controller.abort();
     this.running?.controller.abort();
     this.preparing?.controller.abort();
     this.probeController?.abort();
@@ -815,6 +1106,7 @@ class DesktopDownloads {
           ? (entry.preparationStage ?? "server")
           : "request",
         error: null,
+        errorCode: null,
       });
       const request = (resource, payload) =>
         this.json(
@@ -873,6 +1165,11 @@ class DesktopDownloads {
                 ...entry,
                 id: randomUUID(),
                 itemId: track.id,
+                libraryId: text(track.libraryId) || entry.libraryId,
+                originalTitle: text(track.metadata?.originalTitle),
+                artist: text(track.metadata?.albumArtist) || entry.artist,
+                completed: track.userState?.played === true,
+                favorite: track.userState?.favorite === true,
                 title:
                   text(track.name) || text(track.metadata?.title) || "Track",
                 parentId: entry.itemId,
@@ -951,16 +1248,26 @@ class DesktopDownloads {
         folder,
       );
       const bundle = asset.bundleUrl ? await request(asset.bundleUrl) : {};
+      const catalogue = catalogueContext(entry, bundle);
+      if (catalogue.libraryId && !catalogue.libraryName) {
+        const cached = this.store.get("lists:" + scope, null)?.libraries;
+        const names = cached?.some((library) => library.id === catalogue.libraryId)
+          ? cached
+          : await request("/api/catalog/libraries").then(({ libraries }) => libraries).catch(() => []);
+        const library = Array.isArray(names) && names.find((item) => item.id === catalogue.libraryId);
+        if (library) catalogue.libraryName = text(library.name);
+      }
       // Replacing a partial also replaces its optional bundle files.
       for (const name of [
         "artwork",
+        ...Object.keys(entry.files?.images ?? {}),
         ...(entry.files?.subtitles ?? []).map((t) => t.name),
       ]) {
         await rm(join(folder, name), { force: true });
       }
       const files = await this.attachments(
         folder,
-        entry,
+        Object.assign(entry, catalogue),
         bundle,
         signal,
         asset.sizeBytes,
@@ -1007,6 +1314,9 @@ class DesktopDownloads {
             );
           let received = offset;
           let lastUpdate = 0;
+          let rateAt = performance.now();
+          let rateBytes = received;
+          const job = this.running;
           const counter = new Transform({
             transform: (chunk, _encoding, callback) => {
               watchdog.refresh();
@@ -1015,8 +1325,15 @@ class DesktopDownloads {
                 callback(new Error("The download exceeded its expected size."));
                 return;
               }
-              if (!signal.aborted && Date.now() - lastUpdate > 300) {
-                lastUpdate = Date.now();
+              const now = performance.now();
+              if (job && now - rateAt >= 1000) {
+                job.bytesPerSecond = Math.round((received - rateBytes) * 1000 / (now - rateAt));
+                job.rateAt = now;
+                rateAt = now;
+                rateBytes = received;
+              }
+              if (!signal.aborted && now - lastUpdate > 300) {
+                lastUpdate = now;
                 write({ received });
               }
               callback(null, chunk);
@@ -1036,12 +1353,13 @@ class DesktopDownloads {
           clearTimeout(watchdog);
         }
       }
-      const hash = createHash("sha256");
-      for await (const bytes of createReadStream(partial, { signal }))
-        hash.update(bytes);
+      const partialStamp = fileStamp(await stat(partial, { bigint: true }));
+      const actualHash = await hashMedia(partial, signal);
+      const checked = await stat(partial, { bigint: true });
       if (
-        (await stat(partial)).size !== asset.sizeBytes ||
-        hash.digest("hex") !== asset.sha256.toLowerCase()
+        Number(checked.size) !== asset.sizeBytes ||
+        fileStamp(checked) !== partialStamp ||
+        actualHash !== asset.sha256.toLowerCase()
       ) {
         await rm(partial, { force: true });
         throw new Error(
@@ -1049,8 +1367,10 @@ class DesktopDownloads {
         );
       }
       signal.throwIfAborted();
-      await rm(join(folder, "media"), { force: true });
-      await rename(partial, join(folder, "media"));
+      const target = join(folder, "media");
+      await rm(target, { force: true });
+      await rename(partial, target);
+      const verifiedStamp = fileStamp(await stat(target, { bigint: true }));
       const sourceMime = text(asset.mimeType, 128)
         .split(";")[0]
         .trim()
@@ -1069,10 +1389,12 @@ class DesktopDownloads {
         attempts: 0,
         received: asset.sizeBytes,
         total: asset.sizeBytes,
+        verifiedStamp,
         files,
-        duration: asset.durationSeconds ?? 0,
+        duration: asset.durationSeconds || entry.duration || 0,
         mime,
       });
+      void this.refreshLists(true);
     } catch (error) {
       if (signal.aborted) return;
       const attempts = entry.attempts ?? 0;
@@ -1104,9 +1426,11 @@ class DesktopDownloads {
     }
   }
 
-  async attachments(folder, entry, bundle, signal, size, offset) {
-    const result = { media: true, subtitles: [] };
-    entry.attachmentBytes = 0;
+  async attachments(folder, entry, bundle, signal, size, offset, artworkOnly = false) {
+    const result = artworkOnly
+      ? { ...entry.files, images: { ...entry.files?.images } }
+      : { media: true, subtitles: [], images: {} };
+    entry.attachmentBytes = artworkOnly ? entry.attachmentBytes ?? 0 : 0;
     const save = async (resource, filename, kind) => {
       const requestSignal = AbortSignal.any([
         signal,
@@ -1148,17 +1472,29 @@ class DesktopDownloads {
         (x) => x.itemId === entry.itemId && x.type === "Primary",
       ) ??
       (bundle.artwork ?? []).find(
-        (x) => x.itemId === entry.parentId && x.type === "Primary",
-      ) ??
-      (bundle.artwork ?? []).find(
         (x) => x.itemId === entry.itemId && x.type === "Backdrop",
       );
-    if (image?.url)
+    if (!artworkOnly && image?.url) {
       result.artwork = await save(
         image.url,
         "artwork",
         /^image\/(jpeg|png|webp|avif)$/,
       );
+      result.artworkIsBackdrop = Boolean(result.artwork && image.type === "Backdrop");
+    }
+    for (const [name, itemId, type] of [
+      ["backdrop", entry.itemId, "Backdrop"],
+      ["parent-artwork", entry.parentId, "Primary"],
+      ["parent-backdrop", entry.parentId, "Backdrop"],
+      ["season-artwork", entry.seasonId, "Primary"],
+    ]) {
+      if (!itemId || result.images[name] || (name === "backdrop" && result.artworkIsBackdrop)) continue;
+      const source = (bundle.artwork ?? []).find((item) => item.itemId === itemId && item.type === type);
+      if (!source?.url) continue;
+      const mime = await save(source.url, name, /^image\/(jpeg|png|webp|avif)$/);
+      if (mime) result.images[name] = mime;
+    }
+    if (artworkOnly) return result;
     for (const [index, track] of (bundle.subtitles ?? [])
       .slice(0, 16)
       .entries()) {
@@ -1197,6 +1533,7 @@ class DesktopDownloads {
     }
     const next = {
       ...entry,
+      lastPlayedAt: new Date().toISOString(),
       resumeAt: complete ? 0 : Math.min(position, duration),
       completed: complete === true,
     };
@@ -1289,6 +1626,8 @@ class DesktopDownloads {
       const latest = this.store.get(key, state);
       latest.pending = latest.pending.filter((x) => !acknowledged.has(x.id));
       this.store.set(key, latest);
+      if (acknowledged.size && !this.stopped && this.profile?.scope === scope)
+        this.emit();
     } catch {
       // Preserve assigned operation identities for idempotent retries.
     } finally {
@@ -1312,20 +1651,47 @@ class DesktopDownloads {
         ? entry.mime
         : file === "artwork"
           ? entry?.files?.artwork
-          : entry?.files?.subtitles.some((track) => track.name === file)
+          : Object.hasOwn(entry?.files?.images ?? {}, file)
+            ? entry.files.images[file]
+            : entry?.files?.subtitles.some((track) => track.name === file)
             ? "text/vtt; charset=utf-8"
             : null;
     if (!mime || (file !== "artwork" && entry?.status !== "saved"))
       return new Response(null, { status: 404 });
     const target = join(this.store.folder(id, entry.root), file);
     const scope = this.profile?.scope;
-    const data = await stat(target).catch(() => null);
+    const data = await stat(target, { bigint: true }).catch(() => null);
+    const size = data ? Number(data.size) : 0;
     if (
       this.profile?.scope === scope &&
       this.store.find(scope, id)?.root !== entry.root
     )
       return this.local(request);
-    if (!data?.isFile() || (file === "media" && data.size !== entry.total)) {
+    if (this.profile?.scope !== scope || this.stopped)
+      return new Response(null, { status: 404 });
+    const isMedia = file === "media";
+    let damaged = isMedia && size !== entry.total;
+    if (isMedia && data?.isFile() && !damaged && entry.partialHash) {
+      const stamp = fileStamp(data);
+      if (entry.verifiedStamp !== stamp) {
+        const verification = await this.verifySavedMedia(target, stamp, entry.partialHash);
+        const current = this.store.find(scope, id);
+        // A concurrent move, redownload or profile switch invalidates this result.
+        if (
+          verification === null ||
+          this.stopped ||
+          this.profile?.scope !== scope ||
+          current?.status !== "saved" ||
+          current.root !== entry.root ||
+          current.partialHash !== entry.partialHash
+        )
+          return new Response(null, { status: 404 });
+        damaged = !verification;
+        if (!damaged)
+          this.store.write(scope, { ...current, verifiedStamp: stamp });
+      }
+    }
+    if (!data?.isFile() || damaged) {
       // Offer Retry for a missing or truncated download, but leave a disconnected drive alone.
       if (
         file === "media" &&
@@ -1342,20 +1708,22 @@ class DesktopDownloads {
           this.store.write(scope, {
             ...current,
             status: "failed",
-            received: data?.size ?? 0,
-            error:
-              "The downloaded file is missing or incomplete. Retry to download it again.",
+            received: size,
+            errorCode: data?.isFile() && size === entry.total ? "integrity" : null,
+            error: data?.isFile() && size === entry.total
+              ? "The saved file failed verification. Retry to download it again."
+              : "The downloaded file is missing or incomplete. Retry to download it again.",
           });
           this.emit();
         }
       }
       return new Response(null, { status: 404 });
     }
-    const range = byteRange(request.headers.get("range"), data.size);
+    const range = byteRange(request.headers.get("range"), size);
     if (!range)
       return new Response(null, {
         status: 416,
-        headers: { "Content-Range": "bytes */" + data.size },
+        headers: { "Content-Range": "bytes */" + size },
       });
     const headers = {
       "Content-Type": mime,
@@ -1366,7 +1734,7 @@ class DesktopDownloads {
     };
     if (range.status === 206)
       headers["Content-Range"] =
-        "bytes " + range.start + "-" + range.end + "/" + data.size;
+        "bytes " + range.start + "-" + range.end + "/" + size;
     const stream =
       request.method === "HEAD"
         ? null
@@ -1374,6 +1742,28 @@ class DesktopDownloads {
             createReadStream(target, { start: range.start, end: range.end }),
           );
     return new Response(stream, { headers, status: range.status });
+  }
+
+  async verifySavedMedia(target, stamp, digest) {
+    this.mediaVerifications ??= new Map();
+    const key = JSON.stringify([target, stamp, digest]);
+    const existing = this.mediaVerifications.get(key);
+    if (existing) return existing;
+    const verify = (async () => {
+      try {
+        const actual = await hashMedia(target);
+        const after = await stat(target, { bigint: true });
+        return fileStamp(after) === stamp ? actual === digest.toLowerCase() : null;
+      } catch {
+        return null;
+      }
+    })();
+    this.mediaVerifications.set(key, verify);
+    try {
+      return await verify;
+    } finally {
+      this.mediaVerifications.delete(key);
+    }
   }
 }
 

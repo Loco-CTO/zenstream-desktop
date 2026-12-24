@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { randomBytes } = require("node:crypto");
-const { mkdtemp, rm } = require("node:fs/promises");
+const { mkdtemp, open, rm } = require("node:fs/promises");
 const { join } = require("node:path");
 const { tmpdir } = require("node:os");
 const { setTimeout: delay } = require("node:timers/promises");
@@ -32,6 +32,81 @@ test("local byte ranges accept seeking and suffixes and reject malformed request
   });
   assert.equal(byteRange("bytes=50-", 50), null);
   assert.equal(byteRange("bytes=0-4,8-9", 50), null);
+});
+
+test("transient failures debounce, recovery restores the profile and rejection locks it", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-reachability-"));
+  let status = 200;
+  let account = "me";
+  let capabilities = 200;
+  const server = require("node:http").createServer((req, res) => {
+    res.writeHead(
+      req.url.includes("/auth/")
+        ? status
+        : capabilities === 200
+          ? status
+          : capabilities,
+      { "Content-Type": "application/json" },
+    );
+    res.end(
+      JSON.stringify(
+        req.url.includes("/auth/")
+          ? { user: { id: account, username: "Owner" } }
+          : { enabled: true, serverInstanceId: "server" },
+      ),
+    );
+  });
+  const origin = await listen(server);
+  const client = new DesktopDownloads({
+    directory,
+    origin,
+    upstream: new URL(origin),
+    changed() {},
+    cookies: { get: async () => [] },
+  });
+  t.after(async () => {
+    client.stop();
+    server.closeAllConnections();
+    server.close();
+    client.store.db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await client.probe();
+  assert.equal(client.snapshot().profile, "Owner");
+  await client.setOffline(true);
+  await client.checkAvailability();
+  assert.equal(client.snapshot().serverAvailable, true);
+  assert.equal(client.snapshot().offline, true);
+  for (const code of [503, 401]) {
+    status = code;
+    await client.setOffline(false);
+    assert.equal(client.snapshot().offline, true);
+    assert.equal(client.snapshot().profile, "Owner");
+    assert.equal(client.snapshot().reconnectIssue, code === 401 ? "authentication" : "unavailable");
+  }
+  status = 200;
+  await client.setOffline(false);
+  assert.equal(client.snapshot().offline, false);
+  status = 503;
+  await client.probe();
+  assert.equal(client.snapshot().connected, true);
+  await client.probe();
+  assert.equal(client.snapshot().connected, false);
+  assert.equal(client.snapshot().profile, "Owner");
+  status = 200;
+  await client.probe();
+  assert.equal(client.snapshot().authenticated, true);
+  account = "new-user";
+  capabilities = 503;
+  await client.probe();
+  assert.equal(client.snapshot().profile, null);
+  capabilities = 200;
+  await client.probe();
+  assert.equal(client.snapshot().authenticated, true);
+  status = 401;
+  await client.probe();
+  assert.equal(client.snapshot().profile, null);
+  assert.deepEqual(client.snapshot().entries, []);
 });
 
 test("downloads resume from disk and play with subtitles after restarting offline", async (context) => {
@@ -69,6 +144,9 @@ test("downloads resume from disk and play with subtitles after restarting offlin
   await desktop.enqueue({
     Id: "llama-drama",
     Name: "Llama Drama",
+    LibraryId: "shows",
+    OriginalTitle: "ラマ",
+    UserData: { IsFavorite: true },
     Type: "Episode",
     SeriesId: "caminandes",
     SeriesName: "Caminandes",
@@ -91,9 +169,17 @@ test("downloads resume from disk and play with subtitles after restarting offlin
   restored = new DesktopDownloads(settings);
   const snapshot = restored.snapshot();
   assert.equal(snapshot.offline, true);
+  assert.equal(snapshot.entries[0].libraryId, "shows");
+  assert.equal(snapshot.entries[0].originalTitle, "ラマ");
+  assert.equal(snapshot.entries[0].favorite, true);
   assert.equal(snapshot.entries.length, 1);
   const entry = snapshot.entries[0];
   assert.equal(entry.quality, "original");
+  const scope = restored.profile.scope;
+  const legacy = restored.store.find(scope, id);
+  assert.ok(legacy.verifiedStamp);
+  delete legacy.verifiedStamp;
+  restored.store.write(scope, legacy);
   const response = await restored.local(
     new Request(entry.url, { headers: { Range: "bytes=1000-1010" } }),
   );
@@ -103,10 +189,12 @@ test("downloads resume from disk and play with subtitles after restarting offlin
     Buffer.from(await response.arrayBuffer()),
     bytes.subarray(1000, 1011),
   );
+  assert.ok(restored.store.find(scope, id).verifiedStamp);
   const subtitles = await restored.local(new Request(entry.subtitles[0].url));
   assert.match(await subtitles.text(), /WEBVTT/);
   restored.checkpoint(id, 22, 90, false);
   assert.equal(restored.snapshot().entries[0].resumeAt, 22);
+  assert.equal(restored.snapshot().pendingSync, 1);
   await restored.setOffline(false);
   await until(() =>
     sync.some(
@@ -115,8 +203,30 @@ test("downloads resume from disk and play with subtitles after restarting offlin
         operation.payload.positionSeconds === 22,
     ),
   );
+  await until(() => restored.snapshot().pendingSync === 0);
   const saved = restored.store.find(restored.profile.scope, id);
-  await rm(join(restored.store.folder(id, saved.root), "media"));
+  const target = join(restored.store.folder(id, saved.root), "media");
+  const file = await open(target, "r+");
+  try {
+    await file.write(Buffer.from([bytes[1000] ^ 255]), 0, 1, 1000);
+  } finally {
+    await file.close();
+  }
+  const requested = await Promise.all(
+    Array.from({ length: 4 }, () =>
+      restored.local(new Request(entry.url, { headers: { Range: "bytes=1000-1000" } })),
+    ),
+  );
+  assert.deepEqual(requested.map((item) => item.status), [404, 404, 404, 404]);
+  assert.equal(restored.snapshot().entries[0].status, "failed");
+  await restored.action(id, "retry");
+  await until(() => restored.snapshot().entries[0].status === "saved");
+  const repaired = await restored.local(
+    new Request(entry.url, { headers: { Range: "bytes=1000-1000" } }),
+  );
+  assert.equal(repaired.status, 206);
+  assert.deepEqual(Buffer.from(await repaired.arrayBuffer()), bytes.subarray(1000, 1001));
+  await rm(target);
   assert.equal((await restored.local(new Request(entry.url))).status, 404);
   assert.equal(restored.snapshot().entries[0].status, "failed");
   await restored.action(id, "retry");
@@ -126,8 +236,62 @@ test("downloads resume from disk and play with subtitles after restarting offlin
     200,
   );
   await restored.lock();
+  assert.equal(restored.snapshot().pendingSync, 0);
   assert.equal(restored.snapshot().entries.length, 0);
   assert.equal((await restored.local(new Request(entry.url))).status, 404);
+});
+
+test("a single episode retains library, series, season and separate saved artwork", async (context) => {
+  const artwork = Buffer.from("fixture artwork");
+  const { server } = previewServer({ video: randomBytes(16_384), artwork, includeBundleContext: true });
+  const origin = await listen(server);
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-context-"));
+  const options = {
+    upstream: new URL(origin),
+    origin,
+    directory,
+    changed() {},
+    cookies: { get: async () => [{ name: "zenstream-session", value: "preview-only" }] },
+  };
+  const service = new DesktopDownloads(options);
+  let reopened;
+  context.after(async () => {
+    service.stop();
+    reopened?.stop();
+    server.closeAllConnections();
+    server.close();
+    service.store.db.close();
+    reopened?.store.db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await service.probe();
+  await service.enqueue({ Id: "llama-drama", Type: "Episode", Name: "Llama Drama" });
+  await until(() => service.snapshot().entries[0]?.status === "saved");
+  const saved = service.snapshot().entries[0];
+  assert.equal(saved.libraryName, "Open films");
+  assert.equal(saved.parentId, "caminandes");
+  assert.equal(saved.parentTitle, "Caminandes");
+  assert.equal(saved.seasonName, "Season 1");
+  assert.match(saved.parentOverview, /stubborn llama/);
+  assert.equal(saved.year, 2013);
+  assert.equal(saved.parentDetails.year, saved.year);
+  assert.deepEqual(saved.genres, ["Animation", "Comedy"]);
+  assert.ok(saved.duration > 0);
+  await service.setOffline(true);
+  service.stop();
+  reopened = new DesktopDownloads(options);
+  const cold = reopened.snapshot().entries[0];
+  for (const [field, suffix] of [
+    ["artwork", "artwork"],
+    ["parentArtwork", "parent-artwork"],
+    ["parentBackdrop", "parent-backdrop"],
+    ["seasonArtwork", "season-artwork"],
+  ]) {
+    assert.ok(cold[field].endsWith("/" + suffix));
+    const response = await reopened.local(new Request(cold[field]));
+    assert.equal(response.status, 200);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), artwork);
+  }
 });
 
 test("batch enqueue validates every item before writing and deduplicates existing and repeated items", async (context) => {
@@ -481,4 +645,25 @@ test("smart downloads skip watched episodes, refill in order and keep completed 
   desktop.updateStorage({ autoDownload: true });
   await until(() => queued().length === 2);
   assert.deepEqual(queued(), ["3", "2"]);
+});
+
+test("offline lists retain downloaded tracks in playlist order and discard late identities", async () => {
+  const db = new Map();
+  const client = {
+    profile: {scope:"first"}, authenticated:true, emit() {},
+    store: {get: k => db.get(k), set: (k,v) => db.set(k,v),
+      list: () => ["1","2"].map(itemId => ({itemId, type:"Audio",status:"saved"}))},
+    json: async path => path.endsWith("following") ? {items:[{id:"1"}]} :
+      path.endsWith("playlists") ? {items:[{id:"p",name:"Mix",shareToken:"private"}]} :
+        {items:["2","3","1"].map(id => ({item:{id}}))}
+  };
+  await DesktopDownloads.prototype.refreshLists.call(client, true);
+  const saved = db.get("lists:first");
+  assert.deepEqual(saved.playlists[0].ids, ["2","1"]);
+  assert.equal(saved.playlists[0].shareToken, undefined);
+  assert.deepEqual(saved.watchlist, ["1"]);
+  client.json = async () => {client.profile.scope = "second"; return {items:[]}};
+  await DesktopDownloads.prototype.refreshLists.call(client, true);
+  assert.equal(db.size, 1);
+  assert.equal(db.get("lists:first"), saved);
 });
