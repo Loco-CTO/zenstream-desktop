@@ -128,7 +128,7 @@ async function relocate(service, folder) {
       throw Error("Nested folder");
     const files = [];
     for (const name of await readdir(source)) {
-      if (!/^(media|partial|artwork|sub-\d+\.vtt)$/.test(name)) continue;
+      if (!/^(media|partial|artwork|backdrop|parent-artwork|parent-backdrop|season-artwork|sub-\d+\.vtt)$/.test(name)) continue;
       const stat = await lstat(join(source, name));
       if (!stat.isFile()) throw Error("Unexpected file");
       files.push({ name, size: stat.size });

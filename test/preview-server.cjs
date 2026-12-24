@@ -14,6 +14,7 @@ function previewServer({
   assetState = () => "ready",
   originalMime = "video/mp4",
   holdTransfer,
+  includeBundleContext = false,
 }) {
   const serverId = "desktop-preview";
   const user = { id: "preview-user", username: "Preview" };
@@ -262,7 +263,12 @@ function previewServer({
           return;
         }
         if (access[2] === "bundle") {
+          const title = catalog.find((entry) => entry.id === asset.record.itemId);
+          const context = includeBundleContext && title
+            ? [title, ...catalog.filter((entry) => [title.seriesId, title.seasonId, title.albumId].includes(entry.id))]
+            : [];
           json(response, {
+            items: context,
             artwork: [
               {
                 itemId: asset.record.itemId,
@@ -272,6 +278,13 @@ function previewServer({
                   asset.record.itemId +
                   "/images/Primary",
               },
+              ...context.filter((item) => item.id !== asset.record.itemId).flatMap((item) =>
+                ["Primary", "Backdrop"].map((type) => ({
+                  itemId: item.id,
+                  type,
+                  url: "/api/catalog/items/" + item.id + "/images/" + type,
+                })),
+              ),
             ],
             subtitles: [
               {

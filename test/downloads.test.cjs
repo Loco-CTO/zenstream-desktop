@@ -241,6 +241,59 @@ test("downloads resume from disk and play with subtitles after restarting offlin
   assert.equal((await restored.local(new Request(entry.url))).status, 404);
 });
 
+test("a single episode retains library, series, season and separate saved artwork", async (context) => {
+  const artwork = Buffer.from("fixture artwork");
+  const { server } = previewServer({ video: randomBytes(16_384), artwork, includeBundleContext: true });
+  const origin = await listen(server);
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-context-"));
+  const options = {
+    upstream: new URL(origin),
+    origin,
+    directory,
+    changed() {},
+    cookies: { get: async () => [{ name: "zenstream-session", value: "preview-only" }] },
+  };
+  const service = new DesktopDownloads(options);
+  let reopened;
+  context.after(async () => {
+    service.stop();
+    reopened?.stop();
+    server.closeAllConnections();
+    server.close();
+    service.store.db.close();
+    reopened?.store.db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await service.probe();
+  await service.enqueue({ Id: "llama-drama", Type: "Episode", Name: "Llama Drama" });
+  await until(() => service.snapshot().entries[0]?.status === "saved");
+  const saved = service.snapshot().entries[0];
+  assert.equal(saved.libraryName, "Open films");
+  assert.equal(saved.parentId, "caminandes");
+  assert.equal(saved.parentTitle, "Caminandes");
+  assert.equal(saved.seasonName, "Season 1");
+  assert.match(saved.parentOverview, /stubborn llama/);
+  assert.equal(saved.year, 2013);
+  assert.equal(saved.parentDetails.year, saved.year);
+  assert.deepEqual(saved.genres, ["Animation", "Comedy"]);
+  assert.ok(saved.duration > 0);
+  await service.setOffline(true);
+  service.stop();
+  reopened = new DesktopDownloads(options);
+  const cold = reopened.snapshot().entries[0];
+  for (const [field, suffix] of [
+    ["artwork", "artwork"],
+    ["parentArtwork", "parent-artwork"],
+    ["parentBackdrop", "parent-backdrop"],
+    ["seasonArtwork", "season-artwork"],
+  ]) {
+    assert.ok(cold[field].endsWith("/" + suffix));
+    const response = await reopened.local(new Request(cold[field]));
+    assert.equal(response.status, 200);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), artwork);
+  }
+});
+
 test("batch enqueue validates every item before writing and deduplicates existing and repeated items", async (context) => {
   const directory = await mkdtemp(join(tmpdir(), "zenstream-queue-"));
   const address = "http://127.0.0.1:1";

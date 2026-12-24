@@ -109,6 +109,61 @@ function belongsToSeries(entry, follow) {
   );
 }
 
+function displayDetails(item) {
+  if (!item) return {};
+  const metadata = item.metadata ?? {};
+  const releaseDate = text(metadata.date) || text(metadata.releaseDate);
+  const year = [metadata.year, releaseDate]
+    .map((value) => /^(\d{4})/.exec(String(value ?? "")))
+    .find(Boolean);
+  const genres = metadata.genres ?? metadata.tags;
+  const duration = [item.durationSeconds, metadata.durationSeconds, metadata.runtimeMinutes * 60]
+    .find((seconds) => Number.isFinite(seconds) && seconds > 0);
+  return {
+    ...(year ? { year: Number(year[1]) } : {}),
+    ...(releaseDate ? { releaseDate } : {}),
+    ...(duration ? { duration } : {}),
+    ...(Array.isArray(genres) ? { genres: genres.slice(0, 50).map((genre) => text(genre)).filter(Boolean) } : {}),
+    ...(metadata.officialRating || metadata.certification
+      ? { officialRating: text(metadata.officialRating) || text(metadata.certification) } : {}),
+    ...(Number.isFinite(metadata.communityRating) ? { communityRating: metadata.communityRating } : {}),
+  };
+}
+
+function catalogueContext(entry, bundle) {
+  const items = Array.isArray(bundle.items) ? bundle.items : [];
+  const saved = items.find((item) => item?.id === entry.itemId);
+  const parentId = text(entry.type === "Episode" ? saved?.seriesId : saved?.albumId) || entry.parentId;
+  const seasonId = text(saved?.seasonId) || entry.seasonId;
+  const parent = items.find((item) => item?.id === parentId);
+  const season = items.find((item) => item?.id === seasonId);
+  const parentMetadata = parent?.metadata;
+  return {
+    ...displayDetails(saved),
+    title: text(saved?.name) || entry.title,
+    libraryId: text(saved?.libraryId) || entry.libraryId,
+    libraryName: text(saved?.libraryName) || entry.libraryName,
+    parentId,
+    parentTitle: text(parent?.name) || text(saved?.seriesName) || text(saved?.metadata?.album) || entry.parentTitle,
+    parentOverview: text(parentMetadata?.overview, 6000) || entry.parentOverview,
+    parentYear: displayDetails(parent).year ?? saved?.seriesProductionYear ?? entry.parentYear,
+    parentDetails: { ...entry.parentDetails, ...displayDetails(parent) },
+    seasonId,
+    seasonName: text(season?.name) || entry.seasonName,
+    season: saved?.seasonNumber ?? entry.season,
+    index: (entry.type === "Audio" ? saved?.trackNumber : saved?.episodeNumber) ?? entry.index,
+    disc: saved?.discNumber ?? entry.disc,
+    originalTitle: text(saved?.metadata?.originalTitle) || entry.originalTitle,
+    overview: text(saved?.metadata?.overview, 6000) || entry.overview,
+    artistId: text(saved?.artistId) || entry.artistId,
+    artist: text(saved?.metadata?.albumArtist) || entry.artist,
+    following: saved?.userState?.following ?? entry.following,
+    favorite: saved?.userState?.favorite ?? entry.favorite,
+    catalogueSaved: Boolean(saved) &&
+      (entry.type !== "Episode" || Boolean(parent && season)),
+  };
+}
+
 class CapacityError extends Error {}
 
 function available(folder) {
@@ -278,6 +333,12 @@ class DesktopDownloads {
               : undefined,
           url: files?.media ? mediaUrl(entry.id, "media") : null,
           artwork: files?.artwork ? mediaUrl(entry.id, "artwork") : null,
+          backdrop: files?.images?.backdrop
+            ? mediaUrl(entry.id, "backdrop")
+            : files?.artworkIsBackdrop ? mediaUrl(entry.id, "artwork") : null,
+          parentArtwork: files?.images?.["parent-artwork"] ? mediaUrl(entry.id, "parent-artwork") : null,
+          parentBackdrop: files?.images?.["parent-backdrop"] ? mediaUrl(entry.id, "parent-backdrop") : null,
+          seasonArtwork: files?.images?.["season-artwork"] ? mediaUrl(entry.id, "season-artwork") : null,
           subtitles: (files?.media ? (files.subtitles ?? []) : []).map(
             ({ name, ...track }) => ({
               ...track,
@@ -408,6 +469,33 @@ class DesktopDownloads {
       }
       if (!valid()) return;
       this.store.set(key, next);
+      // Repair older saved rows without touching their media or playback progress.
+      for (const entry of entries.filter((item) => !item.catalogueSaved && item.type === "Episode").slice(0, 3)) {
+        if (!valid() || this.moving) break;
+        try {
+          const bundle = entry.assetId
+            ? await this.json("/api/offline/assets/" + encodeURIComponent(entry.assetId) + "/bundle", signal)
+            : null;
+          if (!bundle || !valid() || this.moving) continue;
+          const context = catalogueContext(entry, bundle);
+          if (!context.catalogueSaved) continue;
+          context.libraryName = next.libraries?.find((library) => library.id === context.libraryId)?.name
+            || context.libraryName;
+          // Use a copy so checkpoints written during artwork requests are retained.
+          const repair = { ...entry, ...context };
+          const files = await this.attachments(
+            this.store.folder(entry.id, entry.root), repair, bundle, signal,
+            entry.total, entry.total, true,
+          );
+          const current = this.store.find(scope, entry.id);
+          if (valid() && current?.status === "saved" && current.root === entry.root && current.assetId === entry.assetId) {
+            this.store.write(scope, { ...current, ...context, files, attachmentBytes: repair.attachmentBytes,
+              following: current.following, favorite: current.favorite });
+          }
+        } catch {
+          // Legacy servers can expire prepared assets. Keep their complete local media.
+        }
+      }
       if (entries.some(e => e.type === "Audio")) {
         const { items } = await this.json("/api/account/playlists", signal);
         const playlists = [];
@@ -1160,16 +1248,26 @@ class DesktopDownloads {
         folder,
       );
       const bundle = asset.bundleUrl ? await request(asset.bundleUrl) : {};
+      const catalogue = catalogueContext(entry, bundle);
+      if (catalogue.libraryId && !catalogue.libraryName) {
+        const cached = this.store.get("lists:" + scope, null)?.libraries;
+        const names = cached?.some((library) => library.id === catalogue.libraryId)
+          ? cached
+          : await request("/api/catalog/libraries").then(({ libraries }) => libraries).catch(() => []);
+        const library = Array.isArray(names) && names.find((item) => item.id === catalogue.libraryId);
+        if (library) catalogue.libraryName = text(library.name);
+      }
       // Replacing a partial also replaces its optional bundle files.
       for (const name of [
         "artwork",
+        ...Object.keys(entry.files?.images ?? {}),
         ...(entry.files?.subtitles ?? []).map((t) => t.name),
       ]) {
         await rm(join(folder, name), { force: true });
       }
       const files = await this.attachments(
         folder,
-        entry,
+        Object.assign(entry, catalogue),
         bundle,
         signal,
         asset.sizeBytes,
@@ -1286,25 +1384,14 @@ class DesktopDownloads {
           : entry.type === "Audio"
             ? "audio/mp4"
             : "video/mp4";
-      // Only project display fields from the saved item. Never persist provider URLs.
-      const saved = Array.isArray(bundle.items)
-        ? bundle.items.find((item) => item?.id === entry.itemId)
-        : null;
       write({
-        libraryId: text(saved?.libraryId) || entry.libraryId,
-        libraryName: text(saved?.libraryName) || entry.libraryName,
-        overview: text(saved?.metadata?.overview, 6000) || entry.overview,
-        originalTitle: text(saved?.metadata?.originalTitle) || entry.originalTitle,
-        artistId: text(saved?.artistId) || entry.artistId,
-        following: saved?.userState?.following ?? entry.following,
-        favorite: saved?.userState?.favorite ?? entry.favorite,
         status: "saved",
         attempts: 0,
         received: asset.sizeBytes,
         total: asset.sizeBytes,
         verifiedStamp,
         files,
-        duration: asset.durationSeconds ?? 0,
+        duration: asset.durationSeconds || entry.duration || 0,
         mime,
       });
       void this.refreshLists(true);
@@ -1339,9 +1426,11 @@ class DesktopDownloads {
     }
   }
 
-  async attachments(folder, entry, bundle, signal, size, offset) {
-    const result = { media: true, subtitles: [] };
-    entry.attachmentBytes = 0;
+  async attachments(folder, entry, bundle, signal, size, offset, artworkOnly = false) {
+    const result = artworkOnly
+      ? { ...entry.files, images: { ...entry.files?.images } }
+      : { media: true, subtitles: [], images: {} };
+    entry.attachmentBytes = artworkOnly ? entry.attachmentBytes ?? 0 : 0;
     const save = async (resource, filename, kind) => {
       const requestSignal = AbortSignal.any([
         signal,
@@ -1383,17 +1472,29 @@ class DesktopDownloads {
         (x) => x.itemId === entry.itemId && x.type === "Primary",
       ) ??
       (bundle.artwork ?? []).find(
-        (x) => x.itemId === entry.parentId && x.type === "Primary",
-      ) ??
-      (bundle.artwork ?? []).find(
         (x) => x.itemId === entry.itemId && x.type === "Backdrop",
       );
-    if (image?.url)
+    if (!artworkOnly && image?.url) {
       result.artwork = await save(
         image.url,
         "artwork",
         /^image\/(jpeg|png|webp|avif)$/,
       );
+      result.artworkIsBackdrop = Boolean(result.artwork && image.type === "Backdrop");
+    }
+    for (const [name, itemId, type] of [
+      ["backdrop", entry.itemId, "Backdrop"],
+      ["parent-artwork", entry.parentId, "Primary"],
+      ["parent-backdrop", entry.parentId, "Backdrop"],
+      ["season-artwork", entry.seasonId, "Primary"],
+    ]) {
+      if (!itemId || result.images[name] || (name === "backdrop" && result.artworkIsBackdrop)) continue;
+      const source = (bundle.artwork ?? []).find((item) => item.itemId === itemId && item.type === type);
+      if (!source?.url) continue;
+      const mime = await save(source.url, name, /^image\/(jpeg|png|webp|avif)$/);
+      if (mime) result.images[name] = mime;
+    }
+    if (artworkOnly) return result;
     for (const [index, track] of (bundle.subtitles ?? [])
       .slice(0, 16)
       .entries()) {
@@ -1550,7 +1651,9 @@ class DesktopDownloads {
         ? entry.mime
         : file === "artwork"
           ? entry?.files?.artwork
-          : entry?.files?.subtitles.some((track) => track.name === file)
+          : Object.hasOwn(entry?.files?.images ?? {}, file)
+            ? entry.files.images[file]
+            : entry?.files?.subtitles.some((track) => track.name === file)
             ? "text/vtt; charset=utf-8"
             : null;
     if (!mime || (file !== "artwork" && entry?.status !== "saved"))
