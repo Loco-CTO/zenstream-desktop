@@ -26,6 +26,7 @@ const { DownloadStore } = require("./store.cjs");
 const { createTaskbarPlayback } = require("./taskbar-playback.cjs");
 const { installPictureInPicture } = require("./picture-in-picture.cjs");
 const { createAppScaling } = require("./app-scaling.cjs");
+const { projectUpdates } = require("./project-updates.cjs");
 const {
   serverProfiles,
   forgetServer,
@@ -57,6 +58,7 @@ let gateway;
 let service;
 let upstream;
 let store;
+let desktopUpdates;
 let addressFile;
 let switching = false;
 let folderPending = false,
@@ -135,6 +137,14 @@ async function startWeb(directory, orchestrator) {
 }
 
 function installBridge() {
+  for (const method of ["snapshot", "configure"]) {
+    ipcMain.handle("desktop-updates:" + method, (event, value) => {
+      verify(event);
+      return method === "snapshot"
+        ? desktopUpdates.snapshot()
+        : desktopUpdates.configure(value);
+    });
+  }
   const methods = {
     preferences: (patch) => background.preferences(patch),
     storage: (patch) => service?.updateStorage(patch),
@@ -297,9 +307,17 @@ async function launch() {
     icon: windowIcon,
     getWindow: () => window,
   });
+  desktopUpdates = projectUpdates({
+    store,
+    directory: profileDirectory,
+    trust: [],
+    installedVersion: app.getVersion(),
+    arch: process.arch,
+  });
   installBridge();
   await openWindow(initial);
-  require("./updates.cjs").startUpdates(app);
+  const { channel, startup } = desktopUpdates.snapshot();
+  if (channel === "stable") require("./updates.cjs").startUpdates(app, { startup });
 }
 
 function landingPage() {
