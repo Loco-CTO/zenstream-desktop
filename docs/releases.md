@@ -19,7 +19,9 @@ Set the Desktop variable `ZENSTREAM_WINDOWS_PUBLISHER` to the signing certificat
 
 Desktop builds with a project trust root verify the update manifest and installer using [the Desktop updater](../src/project-updates.cjs). Stable checks the latest published stable release. Preview also checks published candidates tied to the current Web Preview revision. Versions allows a manual check, download, cancellation, and installation. The legacy Authenticode path remains available to earlier signed configurations. Users upgrading from a build without the project trust root must first install a build that contains it.
 
-The Desktop workflow uses the `desktop-update-signing` environment. Restrict it to the release workflow on `main`, require independent review, and protect the branch with reviewed changes. Only the signing step reads `DESKTOP_UPDATE_SIGNING_PRIVATE_KEY`. Confirm the approved workflow revision, resolved Desktop and Web commits and build artifact before approving deployment. The draft job attaches the installer, blockmap and signed manifest in the same release. Keep the manifest and its binary signature with the exact installer and tag they describe.
+The Desktop workflow uses the `desktop-update-signing` environment. Its deployment allowlist permits the `main` branch. The signing job also checks the release event and runs only after the resolved installer build. Signing runs automatically for the existing draft-release process, with no environment reviewer gate. Only the signing step reads `DESKTOP_UPDATE_SIGNING_PRIVATE_KEY`. The separate draft job attaches the installer, blockmap and signed manifest in the same release. Keep the manifest and its binary signature with the exact installer and tag they describe.
+
+The production Ed25519 public key has SPKI SHA-256 fingerprint `3466e5b84a270affaca6ae519d0f7746efe20cbd21cd651a0119d9b63e4ea8f8`.
 
 ### Backup and key rotation
 
