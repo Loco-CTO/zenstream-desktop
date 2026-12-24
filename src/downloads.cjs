@@ -16,6 +16,16 @@ const idPattern = /^[a-f0-9-]{36}$/i;
 const sessionCookie =
   /^(?:__Host-zenstream-session|zenstream-session(?:-[a-z0-9-]+)?)$/i;
 
+function fileStamp(data) {
+  return [data.dev, data.ino, data.size, data.mtimeNs, data.ctimeNs].join(":");
+}
+
+async function hashMedia(path, signal) {
+  const hash = createHash("sha256");
+  for await (const bytes of createReadStream(path, { signal })) hash.update(bytes);
+  return hash.digest("hex");
+}
+
 class HttpError extends Error {
   constructor(status) {
     super("Orchestrator returned " + status);
@@ -251,8 +261,14 @@ class DesktopDownloads {
       lists: this.profile ? this.store.get("lists:" + this.profile.scope, null) : null,
       entries: this.store
         .list(this.profile?.scope)
-        .map(({ root, files, assetId, selectionId, ...entry }) => ({
+        .map(({ root, files, assetId, selectionId, verifiedStamp, ...entry }) => ({
           ...entry,
+          bytesPerSecond:
+            entry.status === "downloading" &&
+            this.running?.id === entry.id &&
+            performance.now() - this.running.rateAt < 5000
+              ? this.running.bytesPerSecond
+              : undefined,
           url: files?.media ? mediaUrl(entry.id, "media") : null,
           artwork: files?.artwork ? mediaUrl(entry.id, "artwork") : null,
           subtitles: (files?.media ? (files.subtitles ?? []) : []).map(
@@ -926,6 +942,7 @@ class DesktopDownloads {
           ? (entry.preparationStage ?? "server")
           : "request",
         error: null,
+        errorCode: null,
       });
       const request = (resource, payload) =>
         this.json(
@@ -1123,6 +1140,9 @@ class DesktopDownloads {
             );
           let received = offset;
           let lastUpdate = 0;
+          let rateAt = performance.now();
+          let rateBytes = received;
+          const job = this.running;
           const counter = new Transform({
             transform: (chunk, _encoding, callback) => {
               watchdog.refresh();
@@ -1131,8 +1151,15 @@ class DesktopDownloads {
                 callback(new Error("The download exceeded its expected size."));
                 return;
               }
-              if (!signal.aborted && Date.now() - lastUpdate > 300) {
-                lastUpdate = Date.now();
+              const now = performance.now();
+              if (job && now - rateAt >= 1000) {
+                job.bytesPerSecond = Math.round((received - rateBytes) * 1000 / (now - rateAt));
+                job.rateAt = now;
+                rateAt = now;
+                rateBytes = received;
+              }
+              if (!signal.aborted && now - lastUpdate > 300) {
+                lastUpdate = now;
                 write({ received });
               }
               callback(null, chunk);
@@ -1152,12 +1179,13 @@ class DesktopDownloads {
           clearTimeout(watchdog);
         }
       }
-      const hash = createHash("sha256");
-      for await (const bytes of createReadStream(partial, { signal }))
-        hash.update(bytes);
+      const partialStamp = fileStamp(await stat(partial, { bigint: true }));
+      const actualHash = await hashMedia(partial, signal);
+      const checked = await stat(partial, { bigint: true });
       if (
-        (await stat(partial)).size !== asset.sizeBytes ||
-        hash.digest("hex") !== asset.sha256.toLowerCase()
+        Number(checked.size) !== asset.sizeBytes ||
+        fileStamp(checked) !== partialStamp ||
+        actualHash !== asset.sha256.toLowerCase()
       ) {
         await rm(partial, { force: true });
         throw new Error(
@@ -1165,8 +1193,10 @@ class DesktopDownloads {
         );
       }
       signal.throwIfAborted();
-      await rm(join(folder, "media"), { force: true });
-      await rename(partial, join(folder, "media"));
+      const target = join(folder, "media");
+      await rm(target, { force: true });
+      await rename(partial, target);
+      const verifiedStamp = fileStamp(await stat(target, { bigint: true }));
       const sourceMime = text(asset.mimeType, 128)
         .split(";")[0]
         .trim()
@@ -1196,6 +1226,7 @@ class DesktopDownloads {
         attempts: 0,
         received: asset.sizeBytes,
         total: asset.sizeBytes,
+        verifiedStamp,
         files,
         duration: asset.durationSeconds ?? 0,
         mime,
@@ -1450,13 +1481,38 @@ class DesktopDownloads {
       return new Response(null, { status: 404 });
     const target = join(this.store.folder(id, entry.root), file);
     const scope = this.profile?.scope;
-    const data = await stat(target).catch(() => null);
+    const data = await stat(target, { bigint: true }).catch(() => null);
+    const size = data ? Number(data.size) : 0;
     if (
       this.profile?.scope === scope &&
       this.store.find(scope, id)?.root !== entry.root
     )
       return this.local(request);
-    if (!data?.isFile() || (file === "media" && data.size !== entry.total)) {
+    if (this.profile?.scope !== scope || this.stopped)
+      return new Response(null, { status: 404 });
+    const isMedia = file === "media";
+    let damaged = isMedia && size !== entry.total;
+    if (isMedia && data?.isFile() && !damaged && entry.partialHash) {
+      const stamp = fileStamp(data);
+      if (entry.verifiedStamp !== stamp) {
+        const verification = await this.verifySavedMedia(target, stamp, entry.partialHash);
+        const current = this.store.find(scope, id);
+        // A concurrent move, redownload or profile switch invalidates this result.
+        if (
+          verification === null ||
+          this.stopped ||
+          this.profile?.scope !== scope ||
+          current?.status !== "saved" ||
+          current.root !== entry.root ||
+          current.partialHash !== entry.partialHash
+        )
+          return new Response(null, { status: 404 });
+        damaged = !verification;
+        if (!damaged)
+          this.store.write(scope, { ...current, verifiedStamp: stamp });
+      }
+    }
+    if (!data?.isFile() || damaged) {
       // Offer Retry for a missing or truncated download, but leave a disconnected drive alone.
       if (
         file === "media" &&
@@ -1473,20 +1529,22 @@ class DesktopDownloads {
           this.store.write(scope, {
             ...current,
             status: "failed",
-            received: data?.size ?? 0,
-            error:
-              "The downloaded file is missing or incomplete. Retry to download it again.",
+            received: size,
+            errorCode: data?.isFile() && size === entry.total ? "integrity" : null,
+            error: data?.isFile() && size === entry.total
+              ? "The saved file failed verification. Retry to download it again."
+              : "The downloaded file is missing or incomplete. Retry to download it again.",
           });
           this.emit();
         }
       }
       return new Response(null, { status: 404 });
     }
-    const range = byteRange(request.headers.get("range"), data.size);
+    const range = byteRange(request.headers.get("range"), size);
     if (!range)
       return new Response(null, {
         status: 416,
-        headers: { "Content-Range": "bytes */" + data.size },
+        headers: { "Content-Range": "bytes */" + size },
       });
     const headers = {
       "Content-Type": mime,
@@ -1497,7 +1555,7 @@ class DesktopDownloads {
     };
     if (range.status === 206)
       headers["Content-Range"] =
-        "bytes " + range.start + "-" + range.end + "/" + data.size;
+        "bytes " + range.start + "-" + range.end + "/" + size;
     const stream =
       request.method === "HEAD"
         ? null
@@ -1505,6 +1563,28 @@ class DesktopDownloads {
             createReadStream(target, { start: range.start, end: range.end }),
           );
     return new Response(stream, { headers, status: range.status });
+  }
+
+  async verifySavedMedia(target, stamp, digest) {
+    this.mediaVerifications ??= new Map();
+    const key = JSON.stringify([target, stamp, digest]);
+    const existing = this.mediaVerifications.get(key);
+    if (existing) return existing;
+    const verify = (async () => {
+      try {
+        const actual = await hashMedia(target);
+        const after = await stat(target, { bigint: true });
+        return fileStamp(after) === stamp ? actual === digest.toLowerCase() : null;
+      } catch {
+        return null;
+      }
+    })();
+    this.mediaVerifications.set(key, verify);
+    try {
+      return await verify;
+    } finally {
+      this.mediaVerifications.delete(key);
+    }
   }
 }
 

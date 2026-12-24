@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { randomBytes } = require("node:crypto");
-const { mkdtemp, rm } = require("node:fs/promises");
+const { mkdtemp, open, rm } = require("node:fs/promises");
 const { join } = require("node:path");
 const { tmpdir } = require("node:os");
 const { setTimeout: delay } = require("node:timers/promises");
@@ -161,6 +161,11 @@ test("downloads resume from disk and play with subtitles after restarting offlin
   assert.equal(snapshot.entries.length, 1);
   const entry = snapshot.entries[0];
   assert.equal(entry.quality, "original");
+  const scope = restored.profile.scope;
+  const legacy = restored.store.find(scope, id);
+  assert.ok(legacy.verifiedStamp);
+  delete legacy.verifiedStamp;
+  restored.store.write(scope, legacy);
   const response = await restored.local(
     new Request(entry.url, { headers: { Range: "bytes=1000-1010" } }),
   );
@@ -170,6 +175,7 @@ test("downloads resume from disk and play with subtitles after restarting offlin
     Buffer.from(await response.arrayBuffer()),
     bytes.subarray(1000, 1011),
   );
+  assert.ok(restored.store.find(scope, id).verifiedStamp);
   const subtitles = await restored.local(new Request(entry.subtitles[0].url));
   assert.match(await subtitles.text(), /WEBVTT/);
   restored.checkpoint(id, 22, 90, false);
@@ -185,7 +191,28 @@ test("downloads resume from disk and play with subtitles after restarting offlin
   );
   await until(() => restored.snapshot().pendingSync === 0);
   const saved = restored.store.find(restored.profile.scope, id);
-  await rm(join(restored.store.folder(id, saved.root), "media"));
+  const target = join(restored.store.folder(id, saved.root), "media");
+  const file = await open(target, "r+");
+  try {
+    await file.write(Buffer.from([bytes[1000] ^ 255]), 0, 1, 1000);
+  } finally {
+    await file.close();
+  }
+  const requested = await Promise.all(
+    Array.from({ length: 4 }, () =>
+      restored.local(new Request(entry.url, { headers: { Range: "bytes=1000-1000" } })),
+    ),
+  );
+  assert.deepEqual(requested.map((item) => item.status), [404, 404, 404, 404]);
+  assert.equal(restored.snapshot().entries[0].status, "failed");
+  await restored.action(id, "retry");
+  await until(() => restored.snapshot().entries[0].status === "saved");
+  const repaired = await restored.local(
+    new Request(entry.url, { headers: { Range: "bytes=1000-1000" } }),
+  );
+  assert.equal(repaired.status, 206);
+  assert.deepEqual(Buffer.from(await repaired.arrayBuffer()), bytes.subarray(1000, 1001));
+  await rm(target);
   assert.equal((await restored.local(new Request(entry.url))).status, 404);
   assert.equal(restored.snapshot().entries[0].status, "failed");
   await restored.action(id, "retry");
