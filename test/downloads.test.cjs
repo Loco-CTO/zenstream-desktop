@@ -73,6 +73,20 @@ test("transient failures debounce, recovery restores the profile and rejection l
   });
   await client.probe();
   assert.equal(client.snapshot().profile, "Owner");
+  await client.setOffline(true);
+  await client.checkAvailability();
+  assert.equal(client.snapshot().serverAvailable, true);
+  assert.equal(client.snapshot().offline, true);
+  for (const code of [503, 401]) {
+    status = code;
+    await client.setOffline(false);
+    assert.equal(client.snapshot().offline, true);
+    assert.equal(client.snapshot().profile, "Owner");
+    assert.equal(client.snapshot().reconnectIssue, code === 401 ? "authentication" : "unavailable");
+  }
+  status = 200;
+  await client.setOffline(false);
+  assert.equal(client.snapshot().offline, false);
   status = 503;
   await client.probe();
   assert.equal(client.snapshot().connected, true);

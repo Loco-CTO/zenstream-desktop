@@ -84,6 +84,9 @@ function itemSnapshot(item) {
     type: item.Type,
     parentId: text(item.Type === "Episode" ? item.SeriesId : item.AlbumId),
     parentTitle: text(item.Type === "Episode" ? item.SeriesName : item.Album),
+    seasonId: text(item.SeasonId),
+    seasonName: text(item.SeasonName),
+    disc: Number.isSafeInteger(item.DiscNumber) ? item.DiscNumber : undefined,
     season: Number.isSafeInteger(item.ParentIndexNumber)
       ? item.ParentIndexNumber
       : null,
@@ -235,11 +238,15 @@ class DesktopDownloads {
   snapshot() {
     return {
       profile: this.profile?.username ?? null,
+      accountId: this.profile?.accountId,
       pendingSync: this.profile
         ? (this.store.get("sync:" + this.profile.scope, null)?.pending?.length ?? 0)
         : 0,
       offline: this.offline,
       connected: this.connected,
+      unavailable: this.probeFailures >= 2,
+      serverAvailable: this.serverAvailable === true,
+      reconnectIssue: this.reconnectIssue ?? null,
       authenticated: this.authenticated,
       quality: this.quality,
       storage: {
@@ -287,7 +294,11 @@ class DesktopDownloads {
 
   start() {
     this.timer = setInterval(() => {
-      void this.probe();
+      if (!this.offline) void this.probe();
+      else if (Date.now() >= (this.nextAvailability ?? 0)) {
+        this.nextAvailability = Date.now() + 60000;
+        void this.checkAvailability();
+      }
     }, 8000);
     this.pump();
   }
@@ -299,7 +310,9 @@ class DesktopDownloads {
   }
 
   async fetch(resource, options = {}) {
-    if (this.offline) throw new Error("ZenStream is offline.");
+    if (this.offline && !(options.signal === this.reconnectSignal && this.reconnectSignal &&
+        ["/api/auth/me", "/api/offline/capabilities"].includes(resource) && options.method === "GET"))
+      throw new Error("ZenStream is offline.");
     if (!resource.startsWith("/api/"))
       throw new Error("Invalid download address.");
     const url = new URL(this.upstream.origin);
@@ -369,6 +382,24 @@ class DesktopDownloads {
       !this.offline && this.profile?.scope === scope;
     try {
       const next = { ...old, updated: Date.now() };
+      const libraryIds = new Set(entries.map(e => e.libraryId).filter(Boolean));
+      if (libraryIds.size) {
+        try {
+          const { libraries } = await this.json("/api/catalog/libraries", signal);
+          if (!valid()) return;
+          if (Array.isArray(libraries)) next.libraries = libraries
+            .filter(l => libraryIds.has(l.id))
+            .map(l => ({ id: l.id, name: text(l.name), type: text(l.type) }));
+        } catch { /* Retain the last verified library order on older servers. */ }
+      }
+      if (entries.some(e => e.type === "Episode")) {
+        try {
+          const { nextUp } = await this.json("/api/catalog/home?section=nextUp&view=card&limit=18", signal);
+          if (!valid()) return;
+          if (Array.isArray(nextUp)) next.nextUp = nextUp.map(i => i.id).filter(id => allowed.has(id));
+        } catch { /* Never substitute arbitrary downloaded episodes. */ }
+      }
+      if (!valid()) return;
       try {
         const { items } = await this.json("/api/catalog/following", signal);
         next.watchlist = items.map(i => i.id).filter(id => allowed.has(id));
@@ -406,16 +437,40 @@ class DesktopDownloads {
     }
   }
 
-  async probe() {
-    if (this.stopped || this.offline || this.probeController) return;
+  async checkAvailability() {
+    // No cookies, redirects or account data during deliberate offline use.
+    const profile = this.profile;
+    if (!profile || !this.offline || this.stopped) return;
+    const url = new URL(this.upstream.origin);
+    url.pathname = this.upstream.pathname.replace(/\/$/, "") + "/api/auth/me";
+    let available = false;
+    try {
+      const result = await fetch(url, { redirect: "error", credentials: "omit", signal: AbortSignal.timeout(3500) });
+      available = result.ok || result.status === 401 || result.status === 403;
+      await result.body?.cancel();
+    } catch {}
+    if (!this.stopped && this.offline && this.profile === profile && this.serverAvailable !== available) {
+      this.serverAvailable = available;
+      this.emit();
+    }
+  }
+
+  async probe(reconnect = false) {
+    if (this.stopped || (this.offline && !reconnect) || this.probeController) return;
     const controller = new AbortController();
     this.probeController = controller;
     const signal = AbortSignal.any([
       controller.signal,
       AbortSignal.timeout(3500),
     ]);
+    if (reconnect) this.reconnectSignal = signal;
     try {
       const { user } = await this.json("/api/auth/me", signal);
+      signal.throwIfAborted();
+      if (reconnect && (!user?.id || user.id !== JSON.parse(this.profile.scope)[1])) {
+        this.reconnectIssue = "authentication";
+        return;
+      }
       const reconnecting = !this.connected || !this.authenticated;
       if (!user?.id) {
         this.connected = true;
@@ -438,6 +493,17 @@ class DesktopDownloads {
         this.emit();
       }
       const info = await this.json("/api/offline/capabilities", signal);
+      signal.throwIfAborted();
+      if (reconnect) {
+        if (!info.enabled || !info.serverInstanceId || info.serverInstanceId !== this.profile?.serverId) {
+          this.reconnectIssue = "identity";
+          return;
+        }
+        this.store.set(this.modeKey, false);
+        this.offline = false;
+        this.reconnectIssue = null;
+        this.serverAvailable = false;
+      }
       this.connected = true;
       this.probeFailures = 0;
       if (this.profile && info.serverInstanceId && info.serverInstanceId !== this.profile.serverId) {
@@ -470,6 +536,7 @@ class DesktopDownloads {
       }
       this.profile = {
         scope,
+        accountId: user.id,
         username: user.username || "ZenStream",
         serverId: info.serverInstanceId,
       };
@@ -484,6 +551,11 @@ class DesktopDownloads {
       void this.refreshSeries();
     } catch (error) {
       if (controller.signal.aborted) return;
+      if (reconnect && this.offline) {
+        this.reconnectIssue = error instanceof HttpError && [401, 403].includes(error.status)
+          ? "authentication" : "unavailable";
+        return;
+      }
       // A lost session must not turn into an offline grant for the old account.
       if (error instanceof HttpError && [401, 403].includes(error.status)) {
         this.stopActive();
@@ -492,7 +564,7 @@ class DesktopDownloads {
         this.connected = true;
       } else if (!this.profile) {
         this.connected = error instanceof HttpError;
-      } else if (this.connected && ++this.probeFailures < 2) {
+      } else if (++this.probeFailures < 2) {
         return;
       } else {
         this.connected = false;
@@ -500,6 +572,7 @@ class DesktopDownloads {
       this.authenticated = false;
       this.resetSeriesChecks();
     } finally {
+      this.reconnectSignal = null;
       this.probeController = null;
       this.emit();
       this.pump();
@@ -842,14 +915,17 @@ class DesktopDownloads {
   }
 
   async setOffline(enabled) {
-    this.offline = enabled === true;
-    this.store.set(this.modeKey, this.offline);
-    if (this.offline) {
-      this.onOffline();
-      this.stopActive();
-    }
+    if (enabled !== true) return this.probe(this.offline);
+    if (!this.profile || this.offline) return;
+    this.offline = true;
+    this.authenticated = false;
+    this.connected = false;
+    this.serverAvailable = false;
+    this.reconnectIssue = null;
+    this.store.set(this.modeKey, true);
+    this.onOffline();
+    this.stopActive();
     this.emit();
-    if (!this.offline) await this.probe();
   }
 
   async lock() {

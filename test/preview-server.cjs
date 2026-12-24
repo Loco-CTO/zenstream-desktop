@@ -71,7 +71,11 @@ function previewServer({
   );
   track.metadata.album = album.name;
   track.metadata.albumId = album.id;
-  const catalog = [episode, series, season, film, album, track];
+  const secondEpisode = item("llama-second", "Return", "episode", {
+    seriesId: series.id, seriesName: series.name, parentId: "season-two",
+    seasonId: "season-two", seasonNumber: 2, episodeNumber: 1,
+  });
+  const catalog = [episode, series, season, film, album, track, secondEpisode];
 
   function json(response, body, status = 200, headers = {}) {
     response.writeHead(status, {

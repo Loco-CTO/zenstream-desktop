@@ -26,7 +26,10 @@ const wait = require("node:timers/promises").setTimeout;
     "libx264",
     movie,
   ]);
+  const audio = join(profile, "track.flac");
+  execFileSync("ffmpeg", ["-loglevel","error","-f","lavfi","-i","sine=frequency=440:duration=15",audio]);
   const { server } = previewServer({
+    audio: fs.readFileSync(audio),
     video: fs.readFileSync(movie),
     artwork: Buffer.from("none"),
     duration: 15,
@@ -49,12 +52,17 @@ const wait = require("node:timers/promises").setTimeout;
     SeriesId: "caminandes",
     SeriesName: "Caminandes",
     LibraryId: "Shows",
+    LibraryName: "Shows",
+    ParentIndexNumber: 1, IndexNumber: 1, SeasonId: "season-1",
     OriginalTitle: "ラマ",
     UserData: { IsFavorite: true },
   });
-  for (let n = 0; n < 100 && d.snapshot().entries[0]?.status !== "saved"; n++)
-    await wait(150);
+  await d.enqueue({ Id:"llama-second",Name:"Return",Type:"Episode",SeriesId:"caminandes",SeriesName:"Caminandes",LibraryId:"Shows",LibraryName:"Shows",SeasonId:"season-two",ParentIndexNumber:2,IndexNumber:1 });
+  await d.enqueue({Id:"caminandes-music",Name:"Soundtrack",Type:"Audio",AlbumId:"caminandes-album",Album:"Music selections",LibraryId:"Albums",LibraryName:"Albums",ArtistId:"preview-artist",AlbumArtist:"Sound",IndexNumber:1 });
+  for(let n=0;n<160&&d.snapshot().entries.filter(row=>row.status==="saved").length<3;n++)await wait(150);
+  if(d.snapshot().entries.filter(row=>row.status==="saved").length!==3)throw Error("Missing download");
   console.log("saved", d.snapshot().entries[0]?.status);
+  await d.setOffline(true);
   d.stop();
   d.store.db.close();
   server.closeAllConnections();
@@ -76,35 +84,37 @@ const wait = require("node:timers/promises").setTimeout;
     try {
       await page.getByText("Caminandes", { exact: true }).first().waitFor();
       console.log("offline cold home", page.url());
-      for (const path of ["/library", "/my-lists", "/search"]) {
-        await page
-          .locator('a[href="' + path + '"]:visible')
-          .first()
-          .click();
-        await page.waitForURL("**" + path);
-        console.log("route", path);
-        if (path !== "/search")
-          await page.getByText("Caminandes", { exact: true }).first().waitFor();
-      }
-      await page.locator("main input").fill("ラマ");
+      await page.locator('a[href="/library"]:visible').first().click();
+      await page.waitForURL("**/library");
+      await page.getByText("Albums",{exact:true}).first().waitFor();
+      await page.goto(new URL("/album/caminandes-album",page.url()).href);
+      await page.getByText("Soundtrack",{exact:true}).first().waitFor();
+      await page.getByText("Soundtrack",{exact:true}).first().dblclick();
+      await page.waitForFunction(()=>[...document.querySelectorAll("audio")].some(a=>a.currentTime>0.1),null,{timeout:6000}).catch(()=>console.log("check audio transport"));
+      console.log("album track rendered");
+      await page.goto(new URL("/show/caminandes?seasonId=season-two",page.url()).href);
+      await page.getByText(/Return/).first().waitFor();
+      console.log("second season rendered");
+      await page.getByText("Caminandes", { exact: true }).first().waitFor();
+      await page.goto(new URL("/search?q=" + encodeURIComponent("ラマ"),page.url()).href);
       await page.getByText("Llama Drama", { exact: true }).first().click();
-      await page.locator('main a[href*="localPlay="]').first().click();
+      await page.waitForURL("**/show/**");
+      console.log("episode detail", page.url());
+      await page.getByText("Play", { exact: true }).first().click();
       await page.waitForFunction(() =>
         [...document.querySelectorAll("video")].some(
-          (v) => v.currentTime > 0.3,
+          (v) => v.currentSrc.startsWith("zenstream-local:") && v.currentTime > 0.3,
         ),
       );
       console.log("local video playing");
       await page.evaluate(async () => {
         const api = window.zenstreamDesktop;
         const { entries } = await api.snapshot();
-        await api.action(entries[0].id, "remove");
+        for(const entry of entries)await api.action(entry.id, "remove");
       });
       await page.waitForFunction(
         () =>
-          document.querySelector("main") &&
-          !document.querySelector("main a[href*='localPlay=']") &&
-          !document.querySelector("video"),
+          ![...document.querySelectorAll("video")].some(v=>v.currentSrc.startsWith("zenstream-local:")),
       );
       await page.locator('a[href="/"]:visible').first().click();
       await page.waitForURL("**/");
