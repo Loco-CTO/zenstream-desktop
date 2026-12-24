@@ -28,7 +28,7 @@ jobs:
     outputs:
       builds: ${{ steps.resolve.outputs.builds }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - id: resolve
@@ -53,20 +53,20 @@ jobs:
       run:
         working-directory: zenstream-desktop
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: zenstream-desktop
           persist-credentials: false
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: Loco-CTO/zenstream
           ref: ${{ matrix.build.sha }}
           path: zenstream
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
         with:
           version: 11.10.0
           package_json_file: zenstream/package.json
@@ -90,7 +90,7 @@ jobs:
           }
           npm run dist:win
       - run: npm run smoke
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: installer-${{ matrix.build.target || 'verification' }}
           if-no-files-found: error
@@ -100,18 +100,21 @@ jobs:
             zenstream-desktop/dist/*.yml
             !zenstream-desktop/dist/builder-*.yml
             zenstream-desktop/dist/renderer-build.json
-  draft:
+  sign:
     needs: [resolve, windows]
-    if: github.ref == 'refs/heads/main' && contains(fromJSON('["schedule","workflow_dispatch","repository_dispatch"]'), github.event_name) && needs.resolve.outputs.builds != '[]'
+    if: github.ref == 'refs/heads/main' && contains(fromJSON('["schedule","workflow_dispatch","repository_dispatch"]'), github.event_name) && needs.resolve.outputs.builds != '[]' && !inputs.verify_only && github.event.action != 'web-verify'
     runs-on: ubuntu-latest
+    environment: desktop-update-signing
     permissions:
-      contents: write
+      contents: read
     strategy:
       matrix:
         build: ${{ fromJSON(needs.resolve.outputs.builds) }}
-    concurrency: draft-${{ matrix.build.target }}
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: installer-${{ matrix.build.target || 'verification' }}
           path: files
@@ -126,6 +129,32 @@ jobs:
           test -s *.exe.blockmap
           checksum=$(openssl dgst -sha512 -binary *.exe | openssl base64 -A)
           grep -F -- "$checksum" *.yml
+      - name: Sign the verified installer manifest
+        env:
+          WEB_SHA: ${{ matrix.build.sha }}
+          TARGET_TAG: ${{ matrix.build.target }}
+          DESKTOP_UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.DESKTOP_UPDATE_SIGNING_PRIVATE_KEY }}
+        run: node scripts/sign-desktop-update.cjs files x64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-installer-${{ matrix.build.target }}
+          path: files/
+          if-no-files-found: error
+  draft:
+    needs: [resolve, sign]
+    if: needs.sign.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        build: ${{ fromJSON(needs.resolve.outputs.builds) }}
+    concurrency: draft-${{ matrix.build.target }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: signed-installer-${{ matrix.build.target }}
+          path: files
       - if: matrix.build.target != ''
         env:
           GH_TOKEN: ${{ github.token }}

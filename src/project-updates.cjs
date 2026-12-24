@@ -2,12 +2,14 @@ const { downloadVerifiedUpdate } = require("./update-download.cjs");
 const {
   selectUpdateRelease,
   verifyUpdateManifest,
+  isNewerVersion,
 } = require("./update-verification.cjs");
 
 const githubApi = "https://api.github.com/repos/Loco-CTO/zenstream-desktop/";
 const webPreview =
   "https://api.github.com/repos/Loco-CTO/zenstream/branches/preview";
 const preferencesKey = "desktop-update-preferences";
+const pendingInstallKey = "desktop-update-pending-install";
 
 async function requestBytes(fetcher, url, maximum) {
   const response = await fetcher(url, { signal: AbortSignal.timeout(15000) });
@@ -42,12 +44,23 @@ function projectUpdates({
     channel: saved?.channel === "preview" ? "preview" : "stable",
     startup: saved?.startup !== false,
   };
+  const previousAttempt = store.get(pendingInstallKey, null);
   let state = { status: "idle", available: null };
+  if (typeof previousAttempt === "string") {
+    try {
+      if (isNewerVersion(previousAttempt, installedVersion))
+        state = { status: "install-failed", available: null };
+    } catch {
+      state = { status: "install-failed", available: null };
+    }
+    store.set(pendingInstallKey, null);
+  }
   let release = null;
   let verifiedEnvelope = null;
   let staged = null;
   let pending = false;
   let previewCommit;
+  let transfer;
   const snapshot = () => ({
     ...state,
     ...preferences,
@@ -96,7 +109,7 @@ function projectUpdates({
     );
 
   async function check() {
-    if (pending || staged) return snapshot();
+    if (pending || staged || !snapshot().canInstall) return snapshot();
     pending = true;
     state = { status: "checking", available: null };
     release = null;
@@ -151,6 +164,7 @@ function projectUpdates({
     )
       return snapshot();
     pending = true;
+    transfer = new AbortController();
     state = {
       status: "downloading",
       available: release.version,
@@ -165,16 +179,26 @@ function projectUpdates({
         trust,
         expected: policy(),
         fetchInstaller: fetcher,
+        signal: transfer.signal,
         onProgress: (received, total) => {
           state = { ...state, received, total };
         },
       });
       state = { status: "ready", available: release.version };
     } catch {
-      state = { status: "download-failed", available: release.version };
+      state = {
+        status: transfer.signal.aborted ? "available" : "download-failed",
+        available: release.version,
+      };
     } finally {
+      transfer = undefined;
       pending = false;
     }
+    return snapshot();
+  }
+
+  function cancel() {
+    transfer?.abort();
     return snapshot();
   }
 
@@ -198,9 +222,11 @@ function projectUpdates({
         },
       );
       await staged.verify();
+      store.set(pendingInstallKey, release.version);
       await install(staged.path);
       state = { status: "installing", available: release.version };
     } catch {
+      store.set(pendingInstallKey, null);
       await staged.discard();
       staged = null;
       state = { status: "install-failed", available: release.version };
@@ -210,7 +236,7 @@ function projectUpdates({
     return snapshot();
   }
 
-  return { snapshot, configure, check, download, apply };
+  return { snapshot, configure, check, download, cancel, apply };
 }
 
 module.exports = { projectUpdates };

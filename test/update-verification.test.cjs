@@ -1,11 +1,18 @@
 const assert = require("node:assert/strict");
 const { createHash, generateKeyPairSync, sign } = require("node:crypto");
-const { mkdtemp, readdir, rm, writeFile } = require("node:fs/promises");
+const {
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  writeFile,
+} = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const test = require("node:test");
 const { downloadVerifiedUpdate } = require("../src/update-download.cjs");
 const { projectUpdates } = require("../src/project-updates.cjs");
+const { signInstaller } = require("../scripts/sign-desktop-update.cjs");
 const {
   selectUpdateRelease,
   verifyUpdateManifest,
@@ -43,6 +50,83 @@ const expected = {
   previewCommit,
   now: Date.parse("2026-12-01T00:00:00Z"),
 };
+
+test("release signer verifies provenance and signs a same-build installer with the expected key", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-update-sign-"));
+  t.after(() => rm(directory, { recursive: true }));
+  const build = {
+    desktopVersion: manifest.version,
+    desktopSha: "b".repeat(40),
+    webVersion: manifest.webVersion,
+    webSha: previewCommit,
+  };
+  await writeFile(
+    join(directory, "renderer-build.json"),
+    JSON.stringify(build),
+  );
+  await writeFile(join(directory, name), fixture);
+  const hash = createHash("sha512").update(fixture).digest("base64");
+  await writeFile(
+    join(directory, "latest.yml"),
+    `path: ${name}\nsha512: ${hash}\nsize: ${fixture.length}\n`,
+  );
+  const provenance = { ...build, tag: `v${manifest.version}` };
+  await assert.rejects(
+    signInstaller(
+      directory,
+      "x64",
+      privateKey,
+      { ...provenance, webSha: "c".repeat(40) },
+      trust,
+    ),
+    /provenance/,
+  );
+  await assert.rejects(
+    signInstaller(directory, "x64", privateKey, provenance, []),
+    /signature/,
+  );
+  await signInstaller(directory, "x64", privateKey, provenance, trust);
+  const output = join(
+    directory,
+    `ZenStream-Update-${manifest.version}-x64.json`,
+  );
+  const verified = verifyUpdateManifest(
+    await readFile(output),
+    await readFile(output + ".sig"),
+    trust,
+    expected,
+  );
+  await verifyInstallerFile(join(directory, name), verified);
+});
+
+test("an interrupted download removes the partial installer", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-update-cancel-"));
+  t.after(() => rm(directory, { recursive: true }));
+  const manifestBytes = Buffer.from(JSON.stringify(manifest));
+  const controller = new AbortController();
+  await assert.rejects(
+    downloadVerifiedUpdate({
+      directory,
+      release: { version: manifest.version },
+      manifestBytes,
+      trust,
+      expected,
+      signature: sign(null, manifestBytes, privateKey),
+      signal: controller.signal,
+      fetchInstaller: async () =>
+        new Response(
+          new ReadableStream({
+            start(stream) {
+              stream.enqueue(fixture.subarray(0, 3));
+            },
+          }),
+        ),
+      onProgress: () => controller.abort(),
+    }),
+    { name: "AbortError" },
+  );
+  assert.deepEqual(await readdir(directory), []);
+});
 
 function validate(value = manifest, policy = expected) {
   const bytes = Buffer.from(JSON.stringify(value));
