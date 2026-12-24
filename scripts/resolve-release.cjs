@@ -9,6 +9,92 @@ const api = (path) =>
     }),
   );
 const tagPattern = /^v\d+\.\d+\.\d+(-rc\.[1-9]\d*)?$/;
+const previewTagPattern = /^v\d+\.\d+\.\d+-rc\.[1-9]\d*$/;
+const webImage = "ghcr.io/loco-cto/zenstream";
+
+function inspectImage(reference) {
+  return JSON.parse(
+    execFileSync(
+      "docker",
+      [
+        "buildx",
+        "imagetools",
+        "inspect",
+        reference,
+        "--format",
+        "{{json .Manifest}}",
+      ],
+      { encoding: "utf8" },
+    ),
+  );
+}
+
+function resolveDraft(
+  {
+    event,
+    ref,
+    actor,
+    triggeringActor,
+    owner,
+    tag,
+    sha,
+    digest,
+    version,
+    verifyOnly,
+  },
+  { read = api, inspect = inspectImage } = {},
+) {
+  if (
+    event !== "workflow_dispatch" ||
+    ref !== "refs/heads/main" ||
+    !owner ||
+    [actor, triggeringActor].some(
+      (account) => account?.toLowerCase() !== owner.toLowerCase(),
+    ) ||
+    version ||
+    verifyOnly
+  )
+    throw Error(
+      "Only the repository owner can stage a signed Preview draft on main",
+    );
+  if (
+    !previewTagPattern.test(tag) ||
+    !/^[a-f0-9]{40}$/.test(sha) ||
+    !/^sha256:[a-f0-9]{64}$/.test(digest)
+  )
+    throw Error(
+      "Expected a Preview tag, reviewed Web commit, and sealed image digest",
+    );
+
+  const refName = `refs/heads/release-candidate/${tag}`;
+  const candidate = read(`${web}/git/ref/heads/release-candidate/${tag}`);
+  if (
+    candidate.ref !== refName ||
+    candidate.object?.type !== "commit" ||
+    candidate.object.sha !== sha
+  )
+    throw Error("The reviewed Web candidate ref moved");
+
+  const packageFile = read(`${web}/contents/package.json?ref=${sha}`);
+  const webPackage = JSON.parse(
+    Buffer.from(packageFile.content, "base64").toString("utf8"),
+  );
+  if (
+    `v${webPackage.version}` !== tag ||
+    !read(`${web}/contents/lib?ref=${sha}`).some(
+      (file) => file.name === "desktop-downloads.ts",
+    )
+  )
+    throw Error(
+      "The selected Web candidate cannot build the requested Desktop Preview",
+    );
+
+  for (const imageTag of [tag, `sha-${sha}`]) {
+    if (inspect(`${webImage}:${imageTag}`).digest !== digest)
+      throw Error("The Web image does not match the reviewed draft seal");
+  }
+  return { sha, target: tag, tag, preview: true };
+}
 
 function select(releases, existing, tag, version) {
   const published = releases
@@ -48,9 +134,28 @@ if (require.main === module) {
     WEB_TAG,
     WEB_SHA,
     DESKTOP_VERSION,
+    WEB_DRAFT_SHA,
+    WEB_DRAFT_DIGEST,
   } = process.env;
   let builds;
-  if (
+  if (WEB_DRAFT_SHA || WEB_DRAFT_DIGEST) {
+    const build = resolveDraft({
+      event,
+      ref: process.env.GITHUB_REF,
+      actor: process.env.GITHUB_ACTOR,
+      triggeringActor: process.env.GITHUB_TRIGGERING_ACTOR,
+      owner: process.env.DESKTOP_REPO_OWNER,
+      tag: WEB_TAG,
+      sha: WEB_DRAFT_SHA,
+      digest: WEB_DRAFT_DIGEST,
+      version: DESKTOP_VERSION,
+      verifyOnly: process.env.VERIFY_ONLY === "true",
+    });
+    const existing = api("repos/" + repo + "/releases?per_page=100");
+    builds = existing.some((release) => release.tag_name === build.target)
+      ? []
+      : [build];
+  } else if (
     ["push", "pull_request"].includes(event) ||
     process.env.VERIFY_ONLY === "true"
   ) {
@@ -102,4 +207,4 @@ if (require.main === module) {
     "builds=" + JSON.stringify(builds) + "\n",
   );
 }
-module.exports = { select };
+module.exports = { resolveDraft, select };
