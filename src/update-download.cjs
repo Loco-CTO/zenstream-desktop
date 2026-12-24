@@ -1,5 +1,5 @@
 const { createWriteStream } = require("node:fs");
-const { mkdtemp, rm } = require("node:fs/promises");
+const { mkdtemp, rm, statfs } = require("node:fs/promises");
 const { join } = require("node:path");
 const { Readable, Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
@@ -18,11 +18,20 @@ async function downloadVerifiedUpdate({
   onProgress = () => {},
   signal,
   fetchInstaller = fetch,
+  filesystemStats = statfs,
 }) {
   const descriptor = verifyUpdateManifest(manifestBytes, signature, trust, {
     ...expected,
     version: release.version,
   });
+  const { bavail, bsize } = await filesystemStats(directory, { bigint: true });
+  if (bavail * bsize < BigInt(descriptor.bytes)) {
+    const error = new Error(
+      "There is not enough free space for the update download.",
+    );
+    error.code = "ENOSPC";
+    throw error;
+  }
   const staging = await mkdtemp(join(directory, "update-"));
   const path = join(staging, descriptor.name);
   const discard = () => rm(staging, { recursive: true, force: true });

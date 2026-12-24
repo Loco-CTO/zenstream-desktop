@@ -13,6 +13,27 @@ const test = require("node:test");
 const { downloadVerifiedUpdate } = require("../src/update-download.cjs");
 const { projectUpdates } = require("../src/project-updates.cjs");
 const { signInstaller } = require("../scripts/sign-desktop-update.cjs");
+
+test("known insufficient disk space rejects a verified download before fetching", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-update-space-"));
+  t.after(() => rm(directory, { recursive: true }));
+  const manifestBytes = Buffer.from(JSON.stringify(manifest));
+  await assert.rejects(
+    downloadVerifiedUpdate({
+      directory,
+      release: { version: manifest.version },
+      manifestBytes,
+      trust,
+      expected,
+      signature: sign(null, manifestBytes, privateKey),
+      filesystemStats: async () => ({ bavail: 0n, bsize: 4096n }),
+      fetchInstaller: async () =>
+        assert.fail("must not start an oversized download"),
+    }),
+    { code: "ENOSPC" },
+  );
+  assert.deepEqual(await readdir(directory), []);
+});
 const {
   selectUpdateRelease,
   verifyUpdateManifest,

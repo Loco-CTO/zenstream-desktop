@@ -195,10 +195,11 @@ function projectUpdates({
         },
       });
       state = { status: "ready", available: release.version };
-    } catch {
+    } catch (error) {
       state = {
         status: transfer.signal.aborted ? "available" : "download-failed",
         available: release.version,
+        error: error?.code === "ENOSPC" ? "space" : undefined,
       };
     } finally {
       transfer = undefined;

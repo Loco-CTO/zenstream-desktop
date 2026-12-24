@@ -351,9 +351,9 @@ async function launch() {
   });
   installBridge();
   await openWindow(initial);
-  const { channel, startup, canInstall } = desktopUpdates.snapshot();
+  const { channel, startup, canInstall, status } = desktopUpdates.snapshot();
   if (canInstall) {
-    if (startup) void desktopUpdates.check();
+    if (startup && status !== "install-failed") void desktopUpdates.check();
   } else if (channel === "stable") {
     require("./updates.cjs").startUpdates(app, { startup });
   }
