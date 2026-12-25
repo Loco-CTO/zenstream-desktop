@@ -1,4 +1,5 @@
-const { readFile, rename, writeFile } = require("node:fs/promises");
+const { renameSync } = require("node:fs");
+const { readFile, rename, rm, writeFile } = require("node:fs/promises");
 const { serverUrl } = require("./gateway.cjs");
 
 function profile(address, name) {
@@ -37,18 +38,36 @@ async function readServerAddress(file) {
   return active ? serverUrl(active.address) : null;
 }
 
+async function writePendingProfiles(file, entries) {
+  const pending = file + ".pending";
+  await writeFile(pending, JSON.stringify(entries), { mode: 0o600 });
+  return pending;
+}
+
 async function writeProfiles(file, entries) {
-  await writeFile(file + ".pending", JSON.stringify(entries), { mode: 0o600 });
-  await rename(file + ".pending", file);
+  await rename(await writePendingProfiles(file, entries), file);
+}
+
+async function profilesWithSelection(file, address, name, upstream) {
+  const entries = await serverProfiles(file, upstream);
+  const existing = entries.find((entry) => entry.address === address.href);
+  return [
+    profile(address.href, name ?? existing?.name),
+    ...entries.filter((entry) => entry.address !== address.href),
+  ];
 }
 
 async function saveServerAddress(file, address, name, upstream) {
-  const entries = await serverProfiles(file, upstream);
-  const existing = entries.find((entry) => entry.address === address.href);
-  await writeProfiles(file, [
-    profile(address.href, name ?? existing?.name),
-    ...entries.filter((entry) => entry.address !== address.href),
-  ]);
+  await writeProfiles(file, await profilesWithSelection(file, address, name, upstream));
+}
+
+async function stageServerAddress(file, address, name, upstream) {
+  const entries = await profilesWithSelection(file, address, name, upstream);
+  const pending = await writePendingProfiles(file, entries);
+  return {
+    commit: () => renameSync(pending, file),
+    discard: () => rm(pending, { force: true }),
+  };
 }
 
 // Removing a shortcut deliberately leaves the account session and media intact.
@@ -140,6 +159,7 @@ module.exports = {
   checkServerAddress,
   readServerAddress,
   saveServerAddress,
+  stageServerAddress,
   serverProfiles,
   resolveServerAddress,
   forgetServer,

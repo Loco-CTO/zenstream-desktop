@@ -35,6 +35,7 @@ const {
   resolveServerAddress,
   readServerAddress,
   saveServerAddress,
+  stageServerAddress,
 } = require("./server-address.cjs");
 
 protocol.registerSchemesAsPrivileged([
@@ -253,10 +254,8 @@ function installBridge() {
       if (verify(event).pathname !== "/connect")
         return { error: "The setup window was closed." };
       const previousAddress = upstream;
-      const save = () =>
-        saveServerAddress(addressFile, address, name, previousAddress);
       if (address.href === previousAddress?.href) {
-        await save();
+        await saveServerAddress(addressFile, address, name, previousAddress);
         await service?.setOffline(false);
         await window.loadURL(gateway.origin + landingPage());
       } else {
@@ -264,7 +263,9 @@ function installBridge() {
         const wasOffline = store.get(offlineKey, false);
         store.set(offlineKey, false);
         try {
-          await openWindow(address, save);
+          await openWindow(address, () =>
+            stageServerAddress(addressFile, address, name, previousAddress),
+          );
         } catch (error) {
           if (wasOffline) store.set(offlineKey, true);
           throw error;
@@ -378,7 +379,7 @@ function landingPage() {
 const TITLE_BAR_HEIGHT = 28;
 const TITLE_BAR_COLOR = "#111111";
 
-async function openWindow(address, beforeShow) {
+async function openWindow(address, stageSelection) {
   const previous = window;
   const previousAddress = upstream;
   const previousKey = activeWindowKey;
@@ -439,7 +440,7 @@ async function openWindow(address, beforeShow) {
       current,
       previous,
       gateway.origin + landingPage(),
-      beforeShow,
+      stageSelection,
     );
   } catch (error) {
     gateway.disconnect();

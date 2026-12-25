@@ -9,7 +9,26 @@ const {
   checkServerAddress,
   readServerAddress,
   saveServerAddress,
+  stageServerAddress,
 } = require("../src/server-address.cjs");
+
+test("server selection can be discarded without changing the current profile", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-address-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, "server-address");
+  const current = new URL("https://current.invalid/");
+  const target = new URL("https://replacement.invalid/");
+  await saveServerAddress(file, current, "Current");
+
+  const cancelled = await stageServerAddress(file, target, "Replacement", current);
+  assert.equal((await readServerAddress(file)).href, current.href);
+  await cancelled.discard();
+  assert.equal((await readServerAddress(file)).href, current.href);
+
+  const validated = await stageServerAddress(file, target, "Replacement", current);
+  validated.commit();
+  assert.equal((await readServerAddress(file)).href, target.href);
+});
 
 test("checks the Orchestrator address, supports prefixes, and saves successful choices", async (context) => {
   const http = createServer((request, response) => {

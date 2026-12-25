@@ -6,13 +6,18 @@ const { showWindow } = require("../src/window-handover.cjs");
 function fixture() {
   const events = [];
   const request = Promise.withResolvers();
+  let previousClosed = false;
   const previous = Object.assign(new EventEmitter(), {
-    isDestroyed: () => false,
+    isDestroyed: () => previousClosed,
     isMaximized: () => true,
     destroy: () => events.push("destroy previous"),
   });
+  previous.on("closed", () => {
+    previousClosed = true;
+  });
   const current = Object.assign(new EventEmitter(), {
-    webContents: new EventEmitter(),
+    isDestroyed: () => false,
+    webContents: Object.assign(new EventEmitter(), { isCrashed: () => false }),
     loadURL: () => request.promise,
     maximize: () => events.push("maximize replacement"),
     show: () => events.push("show replacement"),
@@ -22,9 +27,9 @@ function fixture() {
 
 test("reveals a painted maximized replacement before destroying the selector", async () => {
   const { current, previous, request, events } = fixture();
-  const shown = showWindow(current, previous, "http://localhost/", () => {
-    events.push("save server");
-  });
+  const shown = showWindow(current, previous, "http://localhost/", () => ({
+    commit: () => events.push("save server"),
+  }));
   request.resolve();
   await request.promise;
   assert.deepEqual(events, []);
@@ -37,6 +42,26 @@ test("reveals a painted maximized replacement before destroying the selector", a
     "show replacement",
     "destroy previous",
   ]);
+});
+
+test("discards a pending server selection when the selector closes during the write", async () => {
+  const { current, previous, request, events } = fixture();
+  const started = Promise.withResolvers();
+  const prepared = Promise.withResolvers();
+  const shown = showWindow(current, previous, "http://localhost/", () => {
+    started.resolve();
+    return prepared.promise;
+  });
+  request.resolve();
+  current.emit("ready-to-show");
+  await started.promise;
+  previous.emit("closed");
+  prepared.resolve({
+    commit: () => events.push("commit server"),
+    discard: async () => events.push("discard server"),
+  });
+  await assert.rejects(shown, /setup window was closed/);
+  assert.deepEqual(events, ["discard server"]);
 });
 
 test("keeps the selector when loading or persisting the replacement fails", async () => {

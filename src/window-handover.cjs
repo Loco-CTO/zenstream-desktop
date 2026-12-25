@@ -37,15 +37,26 @@ async function loadForHandover(window, previous, url) {
   }
 }
 
-async function showWindow(current, previous, url, beforeShow) {
+async function showWindow(current, previous, url, stageSelection) {
   if (previous?.isDestroyed()) throw new Error("The setup window was closed.");
   if (previous) await loadForHandover(current, previous, url);
   else await current.loadURL(url);
-  await beforeShow?.();
-  if (previous?.isDestroyed()) throw new Error("The setup window was closed.");
-  if (previous?.isMaximized()) current.maximize();
-  current.show();
-  previous?.destroy();
+  const selection = await stageSelection?.();
+  let committed = false;
+  try {
+    if (previous?.isDestroyed())
+      throw new Error("The setup window was closed.");
+    if (current.isDestroyed() || current.webContents.isCrashed())
+      throw new Error("The ZenStream window could not open. Try again.");
+    // The prepared rename and the window reveal share one main-process turn.
+    selection?.commit();
+    committed = true;
+    if (previous?.isMaximized()) current.maximize();
+    current.show();
+    previous?.destroy();
+  } finally {
+    if (!committed) await selection?.discard().catch(() => {});
+  }
 }
 
 module.exports = { showWindow };
