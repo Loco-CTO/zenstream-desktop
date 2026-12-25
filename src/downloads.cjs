@@ -377,8 +377,8 @@ class DesktopDownloads {
       const count = snapshot.entries.length;
       const saved = snapshot.entries.filter(({ status }) => status === "saved").length;
       const state = snapshot.offline ? "offline"
-        : snapshot.authenticationPending ? "authentication-pending"
-        : snapshot.connected ? "online" : "unavailable";
+        : !snapshot.connected ? "unavailable"
+        : snapshot.authenticationPending ? "authentication-pending" : "online";
       if (state !== this.loggedConnection) {
         this.loggedConnection = state;
         this.diagnostics.record("connectivity.changed", { state, scope: this.scopeTrace });

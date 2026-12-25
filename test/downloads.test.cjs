@@ -38,9 +38,11 @@ test("a refreshable access-token expiry keeps the active inventory and local str
   const directory = await mkdtemp(join(tmpdir(), "zenstream-auth-transition-"));
   let access = "valid";
   let account = "owner";
+  const connectivity = [];
   const server = require("node:http").createServer((req, res) => {
     const identity = req.url === "/api/auth/me";
-    res.writeHead(identity && access !== "valid" ? 401 : 200, {
+    const status = access === "unavailable" ? 503 : identity && access !== "valid" ? 401 : 200;
+    res.writeHead(status, {
       "Content-Type": "application/json",
     });
     res.end(JSON.stringify(identity
@@ -53,6 +55,9 @@ test("a refreshable access-token expiry keeps the active inventory and local str
     origin,
     upstream: new URL(origin),
     changed() {},
+    diagnostics: { record: (event, data) => {
+      if (event === "connectivity.changed") connectivity.push(data.state);
+    } },
     cookies: {
       get: async ({ url }) => url.endsWith("/api/auth/refresh") && access !== "gone"
         ? [{ name: "zenstream-refresh", value: "fixture-refresh-only" }]
@@ -92,6 +97,11 @@ test("a refreshable access-token expiry keeps the active inventory and local str
   );
   assert.equal(await streaming.text(), "fixture");
   client.expireAuthentication("another-user");
+  assert.equal(client.snapshot().entries[0]?.id, id);
+  access = "unavailable";
+  await client.probe();
+  await client.probe();
+  assert.equal(connectivity.at(-1), "unavailable");
   assert.equal(client.snapshot().entries[0]?.id, id);
   access = "valid";
   await client.probe();
