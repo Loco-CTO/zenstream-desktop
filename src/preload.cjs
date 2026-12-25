@@ -1,5 +1,12 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
+window.addEventListener("error", () =>
+  ipcRenderer.send("diagnostics:renderer", "renderer.exception"),
+);
+window.addEventListener("unhandledrejection", () =>
+  ipcRenderer.send("diagnostics:renderer", "renderer.rejection"),
+);
+
 window.addEventListener(
   "DOMContentLoaded",
   () => {
@@ -20,6 +27,12 @@ const build = process.argv.findLast((arg) =>
 );
 contextBridge.exposeInMainWorld("zenstreamDesktop", {
   build: build && JSON.parse(build.slice("--zenstream-build=".length)),
+  diagnostics: {
+    state: (verbose) => ipcRenderer.invoke("diagnostics:state", verbose),
+    open: () => ipcRenderer.invoke("diagnostics:open"),
+    export: () => ipcRenderer.invoke("diagnostics:export"),
+    report: (kind, reason) => ipcRenderer.send("diagnostics:renderer", kind, reason),
+  },
   serverAddress: () => ipcRenderer.invoke("server:address"),
   updatePreferences: {
     snapshot: () => ipcRenderer.invoke("desktop-updates:snapshot"),
@@ -52,6 +65,13 @@ contextBridge.exposeInMainWorld("zenstreamDesktop", {
     ),
   settings: (quality) => ipcRenderer.invoke("downloads:settings", quality),
   offline: (enabled) => ipcRenderer.invoke("downloads:offline", enabled),
+  expireAuthentication: (accountId) =>
+    ipcRenderer.invoke("downloads:expireAuthentication", accountId),
+  onInventoryError: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on("downloads:inventory-error", listener);
+    return () => ipcRenderer.removeListener("downloads:inventory-error", listener);
+  },
   lock: () => ipcRenderer.invoke("downloads:lock"),
   appScaling: {
     get: () => ipcRenderer.invoke("app-scale:get"),

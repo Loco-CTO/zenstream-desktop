@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { randomBytes } = require("node:crypto");
-const { mkdtemp, open, rm } = require("node:fs/promises");
+const { mkdir, mkdtemp, open, rm, writeFile } = require("node:fs/promises");
 const { join } = require("node:path");
 const { tmpdir } = require("node:os");
 const { setTimeout: delay } = require("node:timers/promises");
@@ -32,6 +32,76 @@ test("local byte ranges accept seeking and suffixes and reject malformed request
   });
   assert.equal(byteRange("bytes=50-", 50), null);
   assert.equal(byteRange("bytes=0-4,8-9", 50), null);
+});
+
+test("a refreshable access-token expiry keeps the active inventory and local stream", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-auth-transition-"));
+  let access = "valid";
+  let account = "owner";
+  const server = require("node:http").createServer((req, res) => {
+    const identity = req.url === "/api/auth/me";
+    res.writeHead(identity && access !== "valid" ? 401 : 200, {
+      "Content-Type": "application/json",
+    });
+    res.end(JSON.stringify(identity
+      ? { user: { id: account, username: "Fixture" } }
+      : { enabled: true, serverInstanceId: "fixture" }));
+  });
+  const origin = await listen(server);
+  const client = new DesktopDownloads({
+    directory,
+    origin,
+    upstream: new URL(origin),
+    changed() {},
+    cookies: {
+      get: async ({ url }) => url.endsWith("/api/auth/refresh") && access !== "gone"
+        ? [{ name: "zenstream-refresh", value: "fixture-refresh-only" }]
+        : [],
+    },
+  });
+  t.after(async () => {
+    client.stop();
+    server.closeAllConnections();
+    server.close();
+    client.store.db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await client.probe();
+  const scope = client.profile.scope;
+  const id = "00000000-0000-4000-8000-000000000001";
+  const content = Buffer.from("fixture-download");
+  const folder = client.store.folder(id);
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, "media"), content);
+  client.store.write(scope, {
+    id, itemId: "fixture-item", status: "saved", total: content.length,
+    mime: "video/mp4", files: { media: true, subtitles: [] },
+  });
+  const range = () => client.local(new Request(`zenstream-local://downloads/${id}/media`, {
+    headers: { Range: "bytes=0-6" },
+  }));
+  const initial = await range();
+  assert.equal(initial.status, 206);
+  assert.equal(await initial.text(), "fixture");
+  access = "expired";
+  await client.probe();
+  const streaming = await range();
+  assert.deepEqual(
+    { entry: client.snapshot().entries[0]?.id, rangeStatus: streaming.status },
+    { entry: id, rangeStatus: 206 },
+  );
+  assert.equal(await streaming.text(), "fixture");
+  client.expireAuthentication("another-user");
+  assert.equal(client.snapshot().entries[0]?.id, id);
+  access = "valid";
+  await client.probe();
+  assert.equal(client.snapshot().authenticated, true);
+  assert.equal(client.snapshot().entries[0]?.id, id);
+  account = "another-user";
+  await client.probe();
+  assert.deepEqual(client.snapshot().entries, []);
+  assert.equal((await range()).status, 404);
+  assert.equal(client.store.find(scope, id)?.status, "saved");
 });
 
 test("transient failures debounce, recovery restores the profile and rejection locks it", async (t) => {
