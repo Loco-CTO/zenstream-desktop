@@ -7,6 +7,7 @@ const {
   ipcMain,
   nativeImage,
   protocol,
+  shell,
 } = require("electron");
 const { spawn } = require("node:child_process");
 const { createHash, randomUUID } = require("node:crypto");
@@ -23,6 +24,7 @@ const {
 } = require("./gateway.cjs");
 const { DesktopDownloads } = require("./downloads.cjs");
 const { DownloadStore } = require("./store.cjs");
+const { Diagnostics, errorCode } = require("./diagnostics.cjs");
 const { createTaskbarPlayback } = require("./taskbar-playback.cjs");
 const { installPictureInPicture } = require("./picture-in-picture.cjs");
 const { createAppScaling } = require("./app-scaling.cjs");
@@ -60,6 +62,9 @@ let service;
 let upstream;
 let store;
 let desktopUpdates;
+let diagnostics;
+let quitting = false;
+let diagnosticsDrained = false;
 let addressFile;
 let switching = false;
 let folderPending = false,
@@ -112,13 +117,18 @@ async function startWeb(directory, orchestrator) {
     },
   );
   web.stdout?.on("data", (chunk) => process.stdout.write(chunk));
-  web.stderr?.on("data", (chunk) => process.stderr.write(chunk));
+  web.stderr?.on("data", (chunk) => {
+    process.stderr.write(chunk);
+    diagnostics?.record("web.stderr", {}, { interval: 1000 });
+  });
   let exited = false;
   web.once("exit", () => {
     exited = true;
+    if (!quitting) diagnostics?.record("web.exited");
   });
-  web.once("error", () => {
+  web.once("error", (error) => {
     exited = true;
+    diagnostics?.record("web.exited", { code: errorCode(error) });
   });
   for (let count = 0; count < 120 && !exited; count += 1) {
     if (
@@ -146,11 +156,19 @@ function installBridge() {
     "cancel",
     "apply",
   ]) {
-    ipcMain.handle("desktop-updates:" + method, (event, value) => {
+    ipcMain.handle("desktop-updates:" + method, async (event, value) => {
       verify(event);
-      return method === "configure"
-        ? desktopUpdates.configure(value)
-        : desktopUpdates[method]();
+      try {
+        const result = await (method === "configure"
+          ? desktopUpdates.configure(value)
+          : desktopUpdates[method]());
+        if (["check", "download", "cancel", "apply"].includes(method))
+          diagnostics?.record("updates.action", { operation: method });
+        return result;
+      } catch (error) {
+        diagnostics?.record("ipc.failed", { operation: method, code: errorCode(error) });
+        throw error;
+      }
     });
   }
   const methods = {
@@ -179,6 +197,7 @@ function installBridge() {
       service?.checkpoint(id, position, duration, complete),
     settings: (quality) => service?.updateQuality(quality),
     offline: (enabled) => service?.setOffline(enabled),
+    expireAuthentication: (accountId) => service?.expireAuthentication(accountId),
     lock: () => service?.lock(),
   };
   const verify = (event) => {
@@ -202,11 +221,70 @@ function installBridge() {
     return url;
   };
   for (const [name, handler] of Object.entries(methods)) {
-    ipcMain.handle("downloads:" + name, (event, ...args) => {
-      verify(event);
-      return handler(...args);
+    ipcMain.handle("downloads:" + name, async (event, ...args) => {
+      const started = Date.now();
+      try {
+        verify(event);
+        return await handler(...args);
+      } catch (error) {
+        const code = errorCode(error);
+        diagnostics?.record(code === "TimeoutError" ? "ipc.timed-out" : "ipc.failed", {
+          operation: name, durationMs: Date.now() - started, code,
+        }, { interval: 1000 });
+        throw error;
+      }
     });
   }
+  ipcMain.handle("diagnostics:state", (event, verbose) => {
+    verify(event);
+    if (typeof verbose === "boolean") {
+      store.set("diagnostics-verbose", verbose);
+      diagnostics.verbose = verbose;
+    }
+    return {
+      desktopVersion: diagnostics.desktopVersion,
+      webVersion: diagnostics.webVersion,
+      verbose: diagnostics.verbose,
+    };
+  });
+  ipcMain.handle("diagnostics:open", async (event) => {
+    verify(event);
+    try {
+      await mkdir(diagnostics.directory, { recursive: true });
+      if (await shell.openPath(diagnostics.directory))
+        throw new Error("Could not open the diagnostics folder.");
+    } catch (error) {
+      diagnostics.record("ipc.failed", { operation: "open-logs", code: errorCode(error) });
+      throw new Error("Could not open the diagnostics folder.");
+    }
+  });
+  ipcMain.handle("diagnostics:export", async (event) => {
+    verify(event);
+    const { canceled, filePath } = await dialog.showSaveDialog(window, {
+      defaultPath: `ZenStream-diagnostics-${new Date().toISOString().slice(0, 10)}.jsonl.gz`,
+      filters: [{ name: "Gzip", extensions: ["gz"] }],
+    });
+    if (canceled || !filePath) return false;
+    try {
+      await diagnostics.exportTo(filePath);
+      return true;
+    } catch (error) {
+      diagnostics.record("ipc.failed", { operation: "export", code: errorCode(error) });
+      throw new Error("Could not export diagnostics.");
+    }
+  });
+  const rendererEvents = new Set([
+    "renderer.exception", "renderer.rejection",
+    "local.video-started", "local.video-stopped", "local.video-interrupted",
+    "local.music-started", "local.music-stopped", "local.music-interrupted",
+  ]);
+  ipcMain.on("diagnostics:renderer", (event, kind, reason) => {
+    if (!rendererEvents.has(kind)) return;
+    try {
+      verify(event);
+      diagnostics.record(kind, { reason }, { interval: 1000 });
+    } catch {}
+  });
   if (process.platform === "win32") {
     ipcMain.handle("playback:update", (event, state) => {
       verify(event);
@@ -272,9 +350,15 @@ async function launch() {
   let webOrigin = "http://127.0.0.1:1";
   const profileDirectory = app.getPath("userData");
   await mkdir(profileDirectory, { recursive: true });
+  diagnostics = new Diagnostics(profileDirectory, {
+    desktopVersion: app.getVersion(),
+    webVersion: require("../package.json").rendererBuild?.webVersion,
+  });
+  diagnostics.record("main.started");
   addressFile = join(profileDirectory, "server-address");
   appScaling = createAppScaling(join(profileDirectory, "app-scale"));
   store = new DownloadStore(join(profileDirectory, "offline"));
+  diagnostics.verbose = store.get("diagnostics-verbose", false) === true;
   const saved = await readServerAddress(addressFile);
   const developmentAddress = process.env.ZENSTREAM_ORCHESTRATOR_URL;
   const initial =
@@ -425,7 +509,8 @@ async function openWindow(address) {
     }
     background.onClose(event);
   });
-  current.webContents.on("render-process-gone", () => {
+  current.webContents.on("render-process-gone", (_event, detail) => {
+    if (!quitting) diagnostics?.record("renderer.crashed", { reason: detail.reason });
     if (current === window) background.playback(null);
   });
   taskbarPlayback =
@@ -493,6 +578,7 @@ async function openWindow(address) {
       origin: gateway.origin,
       cookies: browserSession.cookies,
       store,
+      diagnostics,
       onOffline: () => {
         if (window === current) gateway.disconnect();
       },
@@ -501,6 +587,10 @@ async function openWindow(address) {
           background.transfers(snapshot.entries);
           current.webContents.send("downloads:change", snapshot);
         }
+      },
+      inventoryUnavailable: () => {
+        if (!current.isDestroyed() && window === current)
+          current.webContents.send("downloads:inventory-error");
       },
     });
     await service.probe();
@@ -526,15 +616,32 @@ else {
     .whenReady()
     .then(launch)
     .catch((error) => {
+      diagnostics?.record("main.start-failed", { code: errorCode(error) });
       dialog.showErrorBox("Could not start ZenStream", error.message);
       app.quit();
     });
 }
 app.on("window-all-closed", () => app.quit());
+process.on("uncaughtExceptionMonitor", (error) => diagnostics?.crash(error));
+app.on("child-process-gone", (_event, detail) => {
+  if (!quitting) diagnostics?.record("child.exited", { reason: detail.reason }, { interval: 1000 });
+});
 app.on("before-quit", (event) => {
   if (service?.moving) {
     event.preventDefault();
     quitAfterMove = true;
+    return;
+  }
+  if (diagnostics && !diagnosticsDrained) {
+    event.preventDefault();
+    if (!quitting) {
+      quitting = true;
+      diagnostics.record("main.quitting");
+      void Promise.race([diagnostics.queue, wait(250)]).finally(() => {
+        diagnosticsDrained = true;
+        app.quit();
+      });
+    }
     return;
   }
   background?.dispose();

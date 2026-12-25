@@ -12,6 +12,12 @@ The [preload bridge](../src/preload.cjs) exposes Desktop capabilities through `w
 
 Check [download recovery](../test/downloads.test.cjs), [folder moves](../test/download-folder.test.cjs) and [server isolation](../test/server-address.test.cjs) when changing local data handling.
 
+An established account and server scope is retained while the browser refreshes its access token. Download transfers require validated online access. A verified identity change, logout or rejected refresh releases the current scope without removing its data. The local media protocol checks the active scope on file requests.
+
+## Diagnostics
+
+The [diagnostics writer](../src/diagnostics.cjs) runs in Electron and accepts a fixed vocabulary of events and fields. The renderer reports playback and exception categories without passing error messages, media identifiers, headers or URLs. Native download events correlate an active scope with a random runtime identifier. The export reads the bounded local logs through the same field restrictions.
+
 ## Native controls
 
 The [PiP window](../src/picture-in-picture.cjs), [taskbar controls](../src/taskbar-playback.cjs) and [background services](../src/background.cjs) connect the shared player to Windows. Check the main window and PiP separately when changing keyboard focus or playback ownership.

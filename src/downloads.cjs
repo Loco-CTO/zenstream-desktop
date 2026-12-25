@@ -7,6 +7,7 @@ const { Readable, Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const { setTimeout: delay } = require("node:timers/promises");
 const { DownloadStore } = require("./store.cjs");
+const { errorCode } = require("./diagnostics.cjs");
 
 const qualities = ["original", "video-720p", "video-1080p"];
 const seriesCheckInterval = 5 * 60 * 1000;
@@ -15,6 +16,7 @@ const assetPending = ["queued", "preparing", "running"];
 const idPattern = /^[a-f0-9-]{36}$/i;
 const sessionCookie =
   /^(?:__Host-zenstream-session|zenstream-session(?:-[a-z0-9-]+)?)$/i;
+const refreshCookie = /^(?:__Host-)?zenstream-refresh(?:-[a-z0-9-]+)?$/i;
 
 function fileStamp(data) {
   return [data.dev, data.ino, data.size, data.mtimeNs, data.ctimeNs].join(":");
@@ -182,7 +184,9 @@ class DesktopDownloads {
     cookies,
     directory,
     store,
+    diagnostics,
     changed,
+    inventoryUnavailable = () => {},
     onOffline = () => {},
   }) {
     this.upstream = upstream;
@@ -190,6 +194,8 @@ class DesktopDownloads {
     this.cookies = cookies;
     this.store = store ?? new DownloadStore(directory);
     this.changed = changed;
+    this.inventoryUnavailable = inventoryUnavailable;
+    this.diagnostics = diagnostics;
     this.onOffline = onOffline;
     this.profileKey = "profile:" + upstream.href;
     this.profile = this.store.get(this.profileKey, null);
@@ -214,7 +220,9 @@ class DesktopDownloads {
     this.probeFailures = 0;
     this.connected = false;
     this.authenticated = false;
+    this.authenticationChecks = 0;
     this.seriesController = new AbortController();
+    this.localStreams = new Set();
     this.nextSeriesCheck = 0;
   }
 
@@ -303,6 +311,7 @@ class DesktopDownloads {
       serverAvailable: this.serverAvailable === true,
       reconnectIssue: this.reconnectIssue ?? null,
       authenticated: this.authenticated,
+      authenticationPending: this.authenticationPending,
       quality: this.quality,
       storage: {
         moving: !!this.moving,
@@ -350,7 +359,44 @@ class DesktopDownloads {
   }
 
   emit() {
-    this.changed(this.snapshot());
+    let snapshot;
+    try {
+      snapshot = this.snapshot();
+    } catch (error) {
+      this.diagnostics?.record("inventory.read-failed", { code: errorCode(error) }, { interval: 1000 });
+      this.inventoryUnavailable(error);
+      return;
+    }
+    if (this.diagnostics) {
+      const scope = this.profile?.scope;
+      if (scope !== this.loggedScope) {
+        this.loggedScope = scope;
+        this.scopeTrace = scope ? randomUUID() : undefined;
+        this.diagnostics.record("profile.changed", { scope: this.scopeTrace });
+      }
+      const count = snapshot.entries.length;
+      const saved = snapshot.entries.filter(({ status }) => status === "saved").length;
+      const state = snapshot.offline ? "offline"
+        : !snapshot.connected ? "unavailable"
+        : snapshot.authenticationPending ? "authentication-pending" : "online";
+      if (state !== this.loggedConnection) {
+        this.loggedConnection = state;
+        this.diagnostics.record("connectivity.changed", { state, scope: this.scopeTrace });
+      }
+      if (count !== this.loggedCount || saved !== this.loggedSaved) {
+        this.diagnostics.record("inventory.changed", {
+          before: this.loggedCount ?? 0, after: count,
+          savedBefore: this.loggedSaved ?? 0, savedAfter: saved, scope: this.scopeTrace,
+        });
+        this.loggedCount = count;
+        this.loggedSaved = saved;
+      } else {
+        this.diagnostics.record("inventory.changed", {
+          before: count, after: count, savedBefore: saved, savedAfter: saved, scope: this.scopeTrace,
+        }, { verbose: true, interval: 8000 });
+      }
+    }
+    this.changed(snapshot);
   }
 
   start() {
@@ -368,6 +414,7 @@ class DesktopDownloads {
     this.stopped = true;
     clearInterval(this.timer);
     this.stopActive();
+    this.stopLocalStreams();
   }
 
   async fetch(resource, options = {}) {
@@ -552,6 +599,7 @@ class DesktopDownloads {
       AbortSignal.timeout(3500),
     ]);
     if (reconnect) this.reconnectSignal = signal;
+    let sameAccountConfirmed = false;
     try {
       const { user } = await this.json("/api/auth/me", signal);
       signal.throwIfAborted();
@@ -562,22 +610,14 @@ class DesktopDownloads {
       const reconnecting = !this.connected || !this.authenticated;
       if (!user?.id) {
         this.connected = true;
-        this.stopActive();
-        this.profile = null;
-        this.store.set(this.profileKey, null);
-        this.authenticated = false;
-        this.resetSeriesChecks();
+        this.clearProfile();
         return;
       }
       // Identity changes take effect even if capability discovery fails.
       const previous = this.profile && JSON.parse(this.profile.scope);
+      sameAccountConfirmed = previous?.[1] === user.id;
       if (previous && previous[1] !== user.id) {
-        this.running?.controller.abort();
-        this.preparing?.controller.abort();
-        this.syncController?.abort();
-        this.profile = null;
-        this.store.set(this.profileKey, null);
-        this.authenticated = false;
+        this.clearProfile(false);
         this.emit();
       }
       const info = await this.json("/api/offline/capabilities", signal);
@@ -595,10 +635,7 @@ class DesktopDownloads {
       this.connected = true;
       this.probeFailures = 0;
       if (this.profile && info.serverInstanceId && info.serverInstanceId !== this.profile.serverId) {
-        this.stopActive();
-        this.profile = null;
-        this.store.set(this.profileKey, null);
-        this.authenticated = false;
+        this.clearProfile(false);
       }
       if (!info.enabled || !info.serverInstanceId) {
         this.authenticated = false;
@@ -617,6 +654,7 @@ class DesktopDownloads {
       if (this.profile?.scope !== scope) {
         this.running?.controller.abort();
         this.preparing?.controller.abort();
+        this.stopLocalStreams();
         this.resetSeriesChecks();
         this.pruneEmptySeriesFollows(scope);
       } else if (reconnecting) {
@@ -633,22 +671,50 @@ class DesktopDownloads {
         ? Date.parse(info.serverTime) - Date.now()
         : null;
       this.authenticated = true;
+      this.verifiedScope = scope;
+      this.authenticationPending = undefined;
       this.store.set(this.profileKey, this.profile);
       void this.refreshLists(reconnecting);
       void this.sync();
       void this.refreshSeries();
     } catch (error) {
       if (controller.signal.aborted) return;
+      this.diagnostics?.record("inventory.probe-failed", {
+        status: error instanceof HttpError ? error.status : undefined,
+        code: errorCode(error),
+        scope: this.scopeTrace,
+      }, { interval: 4000 });
       if (reconnect && this.offline) {
         this.reconnectIssue = error instanceof HttpError && [401, 403].includes(error.status)
           ? "authentication" : "unavailable";
         return;
       }
-      // A lost session must not turn into an offline grant for the old account.
       if (error instanceof HttpError && [401, 403].includes(error.status)) {
+        const scope = this.profile?.scope;
+        let refreshPossible = false;
+        if (error.status === 401 && scope && this.verifiedScope === scope) {
+          // The refresh cookie belongs to this server's Electron partition.
+          // Its value is never read or forwarded by the inventory probe.
+          try {
+            const cookies = await this.cookies.get({
+              url: this.origin + "/api/auth/refresh",
+            });
+            refreshPossible = cookies.some(({ name }) => refreshCookie.test(name));
+          } catch {
+            // Cookie storage can be temporarily unavailable. Preserve only the
+            // profile already verified in this window while access is uncertain.
+            refreshPossible = true;
+          }
+          if (controller.signal.aborted || this.stopped || this.profile?.scope !== scope)
+            return;
+        }
         this.stopActive();
-        this.profile = null;
-        this.store.set(this.profileKey, null);
+        if (error.status === 401 && scope && (refreshPossible || sameAccountConfirmed)) {
+          this.authenticationPending = ++this.authenticationChecks;
+        } else {
+          // Only a verified, still-refreshable identity may keep the local scope.
+          this.clearProfile();
+        }
         this.connected = true;
       } else if (!this.profile) {
         this.connected = error instanceof HttpError;
@@ -1006,6 +1072,7 @@ class DesktopDownloads {
     if (enabled !== true) return this.probe(this.offline);
     if (!this.profile || this.offline) return;
     this.offline = true;
+    this.authenticationPending = undefined;
     this.authenticated = false;
     this.connected = false;
     this.serverAvailable = false;
@@ -1016,11 +1083,25 @@ class DesktopDownloads {
     this.emit();
   }
 
-  async lock() {
-    this.stopActive();
+  clearProfile(abortProbe = true) {
+    this.stopActive(abortProbe);
+    this.stopLocalStreams();
     this.profile = null;
+    this.verifiedScope = undefined;
+    this.authenticationPending = undefined;
     this.authenticated = false;
     this.store.set(this.profileKey, null);
+  }
+
+  expireAuthentication(accountId) {
+    if (!this.authenticationPending || this.profile?.accountId !== accountId)
+      return;
+    this.clearProfile();
+    this.emit();
+  }
+
+  async lock() {
+    this.clearProfile();
     const all = await this.cookies.get({ url: this.origin + "/" });
     const refresh = await this.cookies.get({
       url: this.origin + "/api/auth/refresh",
@@ -1028,7 +1109,7 @@ class DesktopDownloads {
     for (const cookie of [...all, ...refresh]) {
       if (
         sessionCookie.test(cookie.name) ||
-        /^(?:__Host-)?zenstream-refresh(?:-|$)/.test(cookie.name) ||
+        refreshCookie.test(cookie.name) ||
         ["userId", "username", "token"].includes(cookie.name)
       ) {
         await this.cookies.remove?.(
@@ -1042,13 +1123,18 @@ class DesktopDownloads {
     this.emit();
   }
 
-  stopActive() {
+  stopActive(abortProbe = true) {
     this.listRequest?.controller.abort();
     this.running?.controller.abort();
     this.preparing?.controller.abort();
-    this.probeController?.abort();
+    if (abortProbe) this.probeController?.abort();
     this.syncController?.abort();
     this.resetSeriesChecks();
+  }
+
+  stopLocalStreams() {
+    for (const stream of this.localStreams) stream.destroy();
+    this.localStreams.clear();
   }
 
   pump() {
@@ -1636,6 +1722,22 @@ class DesktopDownloads {
   }
 
   async local(request) {
+    try {
+      const response = await this.localResponse(request);
+      if (!response.ok)
+        this.diagnostics?.record("local.protocol-failed", {
+          status: response.status, scope: this.scopeTrace,
+        }, { interval: 1000 });
+      return response;
+    } catch (error) {
+      this.diagnostics?.record("local.filesystem-failed", {
+        code: errorCode(error), scope: this.scopeTrace,
+      }, { interval: 1000 });
+      return new Response(null, { status: 503 });
+    }
+  }
+
+  async localResponse(request) {
     const url = new URL(request.url);
     const [id, file, extra] = url.pathname.slice(1).split("/");
     if (
@@ -1660,13 +1762,25 @@ class DesktopDownloads {
       return new Response(null, { status: 404 });
     const target = join(this.store.folder(id, entry.root), file);
     const scope = this.profile?.scope;
-    const data = await stat(target, { bigint: true }).catch(() => null);
+    let data;
+    try {
+      data = await stat(target, { bigint: true });
+    } catch (error) {
+      // A busy, unavailable or unreadable filesystem is different from a
+      // missing file. Keep the saved inventory and let the stream retry.
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") {
+        this.diagnostics?.record("local.filesystem-failed", {
+          code: errorCode(error), scope: this.scopeTrace,
+        }, { interval: 1000 });
+        return new Response(null, { status: 503 });
+      }
+    }
     const size = data ? Number(data.size) : 0;
     if (
       this.profile?.scope === scope &&
       this.store.find(scope, id)?.root !== entry.root
     )
-      return this.local(request);
+      return this.localResponse(request);
     if (this.profile?.scope !== scope || this.stopped)
       return new Response(null, { status: 404 });
     const isMedia = file === "media";
@@ -1735,13 +1849,18 @@ class DesktopDownloads {
     if (range.status === 206)
       headers["Content-Range"] =
         "bytes " + range.start + "-" + range.end + "/" + size;
-    const stream =
-      request.method === "HEAD"
-        ? null
-        : Readable.toWeb(
-            createReadStream(target, { start: range.start, end: range.end }),
-          );
-    return new Response(stream, { headers, status: range.status });
+    if (request.method === "HEAD")
+      return new Response(null, { headers, status: range.status });
+    const stream = createReadStream(target, { start: range.start, end: range.end });
+    this.localStreams.add(stream);
+    stream.once("close", () => this.localStreams.delete(stream));
+    stream.on("error", (error) => {
+      if (error.name !== "AbortError")
+        this.diagnostics?.record("local.filesystem-failed", {
+          code: errorCode(error), scope: this.scopeTrace,
+        }, { interval: 1000 });
+    });
+    return new Response(Readable.toWeb(stream), { headers, status: range.status });
   }
 
   async verifySavedMedia(target, stamp, digest) {
