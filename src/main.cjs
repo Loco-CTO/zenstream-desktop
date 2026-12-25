@@ -26,6 +26,7 @@ const { DownloadStore } = require("./store.cjs");
 const { createTaskbarPlayback } = require("./taskbar-playback.cjs");
 const { installPictureInPicture } = require("./picture-in-picture.cjs");
 const { createAppScaling } = require("./app-scaling.cjs");
+const { showWindow } = require("./window-handover.cjs");
 const { projectUpdates } = require("./project-updates.cjs");
 const projectUpdateTrust = require("./update-trust.cjs");
 const {
@@ -34,6 +35,7 @@ const {
   resolveServerAddress,
   readServerAddress,
   saveServerAddress,
+  stageServerAddress,
 } = require("./server-address.cjs");
 
 protocol.registerSchemesAsPrivileged([
@@ -251,13 +253,23 @@ function installBridge() {
       const address = await resolveServerAddress(addressFile, value);
       if (verify(event).pathname !== "/connect")
         return { error: "The setup window was closed." };
-      await saveServerAddress(addressFile, address, name, upstream);
-      if (address.href === upstream?.href) {
+      const previousAddress = upstream;
+      if (address.href === previousAddress?.href) {
+        await saveServerAddress(addressFile, address, name, previousAddress);
         await service?.setOffline(false);
         await window.loadURL(gateway.origin + landingPage());
       } else {
-        store.set("offline:" + address.href, false);
-        await openWindow(address);
+        const offlineKey = "offline:" + address.href;
+        const wasOffline = store.get(offlineKey, false);
+        store.set(offlineKey, false);
+        try {
+          await openWindow(address, () =>
+            stageServerAddress(addressFile, address, name, previousAddress),
+          );
+        } catch (error) {
+          if (wasOffline) store.set(offlineKey, true);
+          throw error;
+        }
       }
       return {};
     } catch (error) {
@@ -367,19 +379,23 @@ function landingPage() {
 const TITLE_BAR_HEIGHT = 28;
 const TITLE_BAR_COLOR = "#111111";
 
-async function openWindow(address) {
+async function openWindow(address, stageSelection) {
   const previous = window;
+  const previousAddress = upstream;
+  const previousKey = activeWindowKey;
+  const previousService = service;
+  const previousTaskbar = taskbarPlayback;
+  const bounds = previous?.getNormalBounds();
   const partition = address
     ? "persist:zenstream-" +
       createHash("sha256").update(address.href).digest("hex")
     : "zenstream-setup";
-  const wasMaximized = previous?.isMaximized();
   const current = new BrowserWindow({
-    ...previous?.getBounds(),
+    width: 1320,
+    height: 880,
+    ...bounds,
     title: "ZenStream",
     ...(!windowIcon.isEmpty() && { icon: windowIcon }),
-    width: previous?.getBounds().width ?? 1320,
-    height: previous?.getBounds().height ?? 880,
     show: false,
     minWidth: 720,
     minHeight: 560,
@@ -412,12 +428,42 @@ async function openWindow(address) {
   });
   activeWindowKey = undefined;
   gateway.disconnect();
-  service?.stop();
   service = undefined;
-  background.playback(null);
-  background.transfers([]);
   window = current;
+  upstream = address;
+  const key = randomUUID();
+  activeWindowKey = key;
+  try {
+    configureWindow(current, address, key);
+    await service?.probe();
+    await showWindow(
+      current,
+      previous,
+      gateway.origin + landingPage(),
+      stageSelection,
+    );
+  } catch (error) {
+    gateway.disconnect();
+    service?.stop();
+    if (!current.isDestroyed()) current.destroy();
+    window = previous?.isDestroyed() ? undefined : previous;
+    upstream = window ? previousAddress : undefined;
+    activeWindowKey = window ? previousKey : undefined;
+    service = window ? previousService : undefined;
+    taskbarPlayback = window ? previousTaskbar : undefined;
+    if (!window) previousService?.stop();
+    background.transfers(service?.snapshot().entries ?? []);
+    throw error;
+  }
+  previousService?.stop();
+  background.playback(null);
+  background.transfers(service?.snapshot().entries ?? []);
+  service?.start();
+}
+
+function configureWindow(current, address, key) {
   current.on("close", (event) => {
+    if (current !== window) return;
     if (service?.moving && !background.preferences().background) {
       event.preventDefault();
       quitAfterMove = true;
@@ -430,10 +476,6 @@ async function openWindow(address) {
   });
   taskbarPlayback =
     process.platform === "win32" ? createTaskbarPlayback(current) : undefined;
-  previous?.destroy();
-  upstream = address;
-  const key = randomUUID();
-  activeWindowKey = key;
   const contentsId = current.webContents.id;
   installPictureInPicture(current, gateway.origin);
   appScaling.attach(current.webContents);
@@ -480,6 +522,7 @@ async function openWindow(address) {
   if (!mediaSessions.has(browserSession)) {
     browserSession.protocol.handle("zenstream-local", (request) =>
       service &&
+      window &&
       !window.isDestroyed() &&
       window.webContents.session === browserSession
         ? service.local(request)
@@ -503,12 +546,7 @@ async function openWindow(address) {
         }
       },
     });
-    await service.probe();
-    service.start();
   }
-  await current.loadURL(gateway.origin + landingPage());
-  if (wasMaximized) current.maximize();
-  current.show();
 }
 
 if (process.env.ZENSTREAM_DESKTOP_USER_DATA)

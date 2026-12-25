@@ -6,6 +6,8 @@
 
 The [preload bridge](../src/preload.cjs) exposes Desktop capabilities through `window.zenstreamDesktop`. Web checks for the relevant capability before displaying native controls. Validate the calling window in the main process and keep filesystem access there.
 
+Switching servers keeps the selector visible while a replacement window loads in the selected server’s Electron partition. The app saves the new selection after the replacement renders. If it cannot load, the selector keeps the previous server so the user can retry.
+
 ## Offline playback
 
 [Downloads](../src/downloads.cjs) manages transfers and progress synchronization. The [store](../src/store.cjs) tracks saved media in SQLite. The local media protocol serves video, music and subtitles from disk, including byte ranges for seeking. [Folder management](../src/download-folder.cjs) handles changes to storage locations.
