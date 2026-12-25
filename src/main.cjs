@@ -406,6 +406,7 @@ async function openWindow(address) {
           JSON.stringify({
             ...require("../package.json").rendererBuild,
             desktopVersion: app.getVersion(),
+            platform: process.platform,
           }),
       ],
     },

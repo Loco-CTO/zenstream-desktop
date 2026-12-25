@@ -55,7 +55,9 @@ async function check() {
       if (
         build &&
         build.webSha === expected.webSha &&
-        build.desktopSha === expected.desktopSha
+        build.desktopSha === expected.desktopSha &&
+        build.desktopVersion === expected.desktopVersion &&
+        build.platform === "win32"
       ) {
         fs.copyFileSync(
           path.join(dir, "resources/renderer-build.json"),
