@@ -7,6 +7,7 @@ const {
   ipcMain,
   nativeImage,
   protocol,
+  screen,
 } = require("electron");
 const { spawn } = require("node:child_process");
 const { createHash, randomUUID } = require("node:crypto");
@@ -386,15 +387,16 @@ async function openWindow(address, stageSelection) {
   const previousService = service;
   const previousTaskbar = taskbarPlayback;
   const bounds = previous?.getNormalBounds();
+  const setupWorkArea = !address && screen.getPrimaryDisplay().workAreaSize;
   const partition = address
     ? "persist:zenstream-" +
       createHash("sha256").update(address.href).digest("hex")
     : "zenstream-setup";
   const current = new BrowserWindow({
-    width: 1320,
-    height: 880,
+    width: setupWorkArea ? Math.min(960, setupWorkArea.width) : 1320,
+    height: setupWorkArea ? Math.min(700, setupWorkArea.height) : 880,
     ...bounds,
-    title: "ZenStream",
+    title: address ? "ZenStream" : "ZenStream — Server setup",
     ...(!windowIcon.isEmpty() && { icon: windowIcon }),
     show: false,
     minWidth: 720,
