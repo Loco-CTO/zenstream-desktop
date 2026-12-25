@@ -20,6 +20,8 @@ const build = process.argv.findLast((arg) =>
 );
 contextBridge.exposeInMainWorld("zenstreamDesktop", {
   build: build && JSON.parse(build.slice("--zenstream-build=".length)),
+  resolveDeviceId: (rendererId) =>
+    ipcRenderer.invoke("device:resolve-id", rendererId),
   serverAddress: () => ipcRenderer.invoke("server:address"),
   updatePreferences: {
     snapshot: () => ipcRenderer.invoke("desktop-updates:snapshot"),

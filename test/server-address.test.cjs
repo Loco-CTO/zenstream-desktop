@@ -5,11 +5,36 @@ const { mkdtemp, rm } = require("node:fs/promises");
 const { join } = require("node:path");
 const { tmpdir } = require("node:os");
 const { listen, createGateway, windowHeader } = require("../src/gateway.cjs");
+const { DownloadStore } = require("../src/store.cjs");
 const {
   checkServerAddress,
   readServerAddress,
   saveServerAddress,
 } = require("../src/server-address.cjs");
+
+test("preserves the migrated device ID on restart and keeps server identities separate", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-device-"));
+  let store = new DownloadStore(directory);
+  context.after(async () => {
+    store.db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const home = "https://home.invalid/";
+  const work = "https://work.invalid/";
+  assert.equal(
+    store.resolveDeviceId(home, "existing-rc2-device"),
+    "existing-rc2-device",
+  );
+  const workId = store.resolveDeviceId(work, "browser-ephemeral");
+  assert.match(workId, /^[a-f0-9-]{36}$/i);
+  store.db.close();
+  store = new DownloadStore(directory);
+  assert.equal(
+    store.resolveDeviceId(home, "new-loopback-origin"),
+    "existing-rc2-device",
+  );
+  assert.equal(store.resolveDeviceId(work, "browser-ephemeral"), workId);
+});
 
 test("checks the Orchestrator address, supports prefixes, and saves successful choices", async (context) => {
   const http = createServer((request, response) => {
