@@ -1,6 +1,13 @@
 const { DatabaseSync } = require("node:sqlite");
+const { randomUUID } = require("node:crypto");
 const { join } = require("node:path");
 const { mkdirSync } = require("node:fs");
+
+const genericDeviceKeys = new Set([
+  "legacy",
+  "browser-ephemeral",
+  "browser-server",
+]);
 
 class DownloadStore {
   constructor(directory) {
@@ -33,6 +40,19 @@ class DownloadStore {
         "INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
       )
       .run(key, JSON.stringify(value));
+  }
+
+  resolveDeviceId(serverAddress, rendererId) {
+    const key = "device-id:" + serverAddress;
+    const saved = this.get(key);
+    if (saved) return saved;
+    const validRendererId =
+      typeof rendererId === "string" &&
+      /^[a-z0-9-]{1,128}$/i.test(rendererId) &&
+      !genericDeviceKeys.has(rendererId.toLowerCase());
+    const id = validRendererId ? rendererId : randomUUID();
+    this.set(key, id);
+    return id;
   }
 
   list(profile) {
