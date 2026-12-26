@@ -64,6 +64,7 @@ module.exports = {
   appId: "space.amai.zenstream.desktop",
   productName: "ZenStream",
   files: ["src/**/*", "package.json", "LICENSE"],
+  asarUnpack: ["node_modules/@koromix/koffi-win32-*/**/*.node"],
   afterPack: bundleWeb,
   extraMetadata: {
     version: build.desktopVersion,

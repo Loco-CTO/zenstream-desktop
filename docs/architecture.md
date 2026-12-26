@@ -21,3 +21,5 @@ The [diagnostics writer](../src/diagnostics.cjs) runs in Electron and accepts a 
 ## Native controls
 
 The [PiP window](../src/picture-in-picture.cjs), [taskbar controls](../src/taskbar-playback.cjs) and [background services](../src/background.cjs) connect the shared player to Windows. Check the main window and PiP separately when changing keyboard focus or playback ownership.
+
+On Windows, [PiP topmost recovery](../src/windows-pip-topmost.cjs) checks the native window after position and visibility events. It restores a demoted PiP behind the lowest visible, uncloaked topmost window. When no such window exists, it restores PiP to the ordinary topmost band. The move preserves activation and geometry. Diagnostics record native and Electron state as booleans.
