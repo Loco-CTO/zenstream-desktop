@@ -1702,13 +1702,46 @@ class DesktopDownloads {
         deviceId: state.deviceId,
         operations,
       });
+      // Never advance epochs or discard queued work on a partial or mismatched
+      // response. Assigned operation IDs are retained for idempotent retry.
+      const terminal = new Set([
+        "applied", "superseded", "duplicate", "privacy_blocked", "rejected",
+      ]);
+      if (
+        !result ||
+        !Number.isSafeInteger(result.historyEpoch) ||
+        result.historyEpoch < 0 ||
+        !Number.isSafeInteger(result.privacyEpoch) ||
+        result.privacyEpoch < 0 ||
+        !Array.isArray(result.acknowledgements) ||
+        result.acknowledgements.length !== operations.length
+      ) throw new Error("Invalid account sync response.");
+      const expected = new Map(operations.map((operation) => [operation.id, operation]));
+      if (
+        expected.size !== operations.length ||
+        operations.some((operation) =>
+          typeof operation.id !== "string" || !operation.id ||
+          !Number.isSafeInteger(operation.sequence) || operation.sequence < 1 ||
+          typeof operation.targetId !== "string" || !operation.targetId
+        ) ||
+        new Set(operations.map((operation) => operation.sequence)).size !== operations.length
+      ) throw new Error("Invalid account sync batch.");
+      const acknowledged = new Set();
+      for (const acknowledgement of result.acknowledgements) {
+        const operation = acknowledgement && expected.get(acknowledgement.id);
+        if (
+          !operation ||
+          acknowledged.has(acknowledgement.id) ||
+          acknowledgement.sequence !== operation.sequence ||
+          acknowledgement.targetId !== operation.targetId ||
+          !terminal.has(acknowledgement.outcome)
+        ) throw new Error("Invalid account sync acknowledgement.");
+        acknowledged.add(acknowledgement.id);
+      }
       this.store.set("epochs:" + scope, {
         historyEpoch: result.historyEpoch,
         privacyEpoch: result.privacyEpoch,
       });
-      const acknowledged = new Set(
-        (result.acknowledgements ?? []).map((x) => x.id),
-      );
       const latest = this.store.get(key, state);
       latest.pending = latest.pending.filter((x) => !acknowledged.has(x.id));
       this.store.set(key, latest);
