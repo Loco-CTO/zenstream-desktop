@@ -1,7 +1,13 @@
+const { randomUUID } = require("node:crypto");
 const { DatabaseSync } = require("node:sqlite");
 const { join } = require("node:path");
 const { mkdirSync } = require("node:fs");
-const { randomUUID } = require("node:crypto");
+
+const genericDeviceKeys = new Set([
+  "legacy",
+  "browser-ephemeral",
+  "browser-server",
+]);
 
 class DownloadStore {
   constructor(directory) {
@@ -36,11 +42,19 @@ class DownloadStore {
       .run(key, JSON.stringify(value));
   }
 
-  installationDeviceId(upstream) {
+  resolveDeviceId(serverAddress, rendererId) {
+    return this.installationDeviceId(serverAddress, rendererId);
+  }
+
+  installationDeviceId(upstream, rendererId) {
     const key = "installation-device:" + upstream;
     const existing = this.get(key, null);
     if (typeof existing === "string" && existing) return existing;
-    const id = randomUUID();
+    const validRendererId =
+      typeof rendererId === "string" &&
+      /^[a-z0-9-]{1,128}$/i.test(rendererId) &&
+      !genericDeviceKeys.has(rendererId.toLowerCase());
+    const id = validRendererId ? rendererId : randomUUID();
     this.set(key, id);
     return id;
   }

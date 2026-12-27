@@ -462,6 +462,11 @@ function installBridge() {
     verify(event);
     return upstream?.href ?? null;
   });
+  ipcMain.handle("device:resolve-id", (event, rendererId) => {
+    verify(event);
+    if (!upstream) throw Error("Select a ZenStream server first.");
+    return store.resolveDeviceId(upstream.href, rendererId);
+  });
   ipcMain.handle("server:profiles", (event) => {
     if (verify(event).pathname !== "/connect")
       throw Error("Open server setup first.");
@@ -659,6 +664,7 @@ async function openWindow(address, stageSelection) {
           JSON.stringify({
             ...require("../package.json").rendererBuild,
             desktopVersion: app.getVersion(),
+            platform: process.platform,
           }),
       ],
     },
@@ -671,7 +677,7 @@ async function openWindow(address, stageSelection) {
   const key = randomUUID();
   activeWindowKey = key;
   try {
-    configureWindow(current, address, key);
+    await configureWindow(current, address, key);
     await service?.probe();
     await showWindow(
       current,
@@ -698,7 +704,7 @@ async function openWindow(address, stageSelection) {
   service?.start();
 }
 
-function configureWindow(current, address, key) {
+async function configureWindow(current, address, key) {
   current.on("close", (event) => {
     if (current !== window) return;
     if (service?.moving && !background.preferences().background) {
