@@ -1,0 +1,55 @@
+name: Signed Desktop upgrade qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/desktop-upgrade-qualification.yml'
+      - 'scripts/qualify-windows-upgrade*'
+      - 'scripts/sign-desktop-update.cjs'
+      - 'assets/setup.nsh'
+      - 'electron-builder.cjs'
+      - 'src/bootstrap.cjs'
+      - 'src/main.cjs'
+      - 'src/project-updates.cjs'
+      - 'src/update-*/**'
+      - 'src/update-*.cjs'
+
+permissions:
+  contents: read
+
+jobs:
+  signed-in-place-upgrade:
+    runs-on: windows-latest
+    timeout-minutes: 38
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: desktop
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Loco-CTO/zenstream
+          ref: 66b72978965139f50325710f9f7af1c34cd1a3b6
+          path: web
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+        with:
+          version: 11.10.0
+          package_json_file: web/package.json
+      - run: npm ci
+        working-directory: desktop
+      - run: pnpm install --frozen-lockfile
+        working-directory: web
+      - name: Build signed disposable packages and run installed upgrade
+        working-directory: desktop
+        run: ./scripts/qualify-windows-upgrade.ps1 -WebDirectory ../web -EvidenceDirectory ../upgrade-evidence
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: desktop-signed-upgrade-evidence
+          path: upgrade-evidence/
+          if-no-files-found: warn
+          retention-days: 14
