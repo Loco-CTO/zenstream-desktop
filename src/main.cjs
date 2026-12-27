@@ -7,6 +7,7 @@ const {
   ipcMain,
   nativeImage,
   protocol,
+  session: electronSession,
   shell,
 } = require("electron");
 const { spawn } = require("node:child_process");
@@ -18,11 +19,21 @@ const { join, resolve } = require("node:path");
 const { setTimeout: wait } = require("node:timers/promises");
 const {
   createGateway,
+  createStagingGateway,
   listen,
   serverUrl,
   windowHeader,
 } = require("./gateway.cjs");
 const { DesktopDownloads } = require("./downloads.cjs");
+const { stageAuthentication } = require("./staged-auth.cjs");
+const { signInHandover } = require("./sign-in-handover.cjs");
+const {
+  promote: promoteCookies,
+  recover: recoverCookies,
+  acknowledge: acknowledgeCookies,
+  pendingAcknowledgement,
+  cleanupBackups,
+} = require("./cookie-handover.cjs");
 const { DownloadStore } = require("./store.cjs");
 const { Diagnostics, errorCode } = require("./diagnostics.cjs");
 const { createTaskbarPlayback } = require("./taskbar-playback.cjs");
@@ -70,6 +81,7 @@ let switching = false;
 let folderPending = false,
   quitAfterMove = false;
 let activeWindowKey;
+let handoverWindowId;
 const mediaSessions = new WeakSet();
 const disconnectedSnapshot = {
   profile: null,
@@ -197,8 +209,20 @@ function installBridge() {
       service?.checkpoint(id, position, duration, complete),
     settings: (quality) => service?.updateQuality(quality),
     offline: (enabled) => service?.setOffline(enabled),
-    expireAuthentication: (accountId) => service?.expireAuthentication(accountId),
-    lock: () => service?.lock(),
+    expireAuthentication: (accountId) => {
+      if (switching) throw new Error("Account handover is in progress.");
+      return service?.expireAuthentication(accountId);
+    },
+    prepareLogout: () => {
+      if (switching) throw new Error("Account handover is in progress.");
+      if (!service) throw new Error("Desktop account scope is unavailable.");
+      return service.prepareLogout();
+    },
+    lock: () => {
+      if (switching) throw new Error("Account handover is in progress.");
+      if (!service) throw new Error("Desktop account scope is unavailable.");
+      return service.lock();
+    },
   };
   const verify = (event) => {
     const frame = event.senderFrame;
@@ -235,6 +259,103 @@ function installBridge() {
       }
     });
   }
+  const openBackup = async (name) => electronSession.fromPartition(name);
+  ipcMain.handle("auth:sign-in", async (event, username, password) => {
+    verify(event);
+    if (switching || folderPending || !service || !upstream || service.handoverPending)
+      throw new Error("Account sign-in is unavailable right now.");
+    if (typeof username !== "string" || !username || username.length > 1024 ||
+        typeof password !== "string" || !password || password.length > 4096)
+      throw new Error("Invalid sign-in details.");
+    switching = true;
+    const current = window;
+    const currentService = service;
+    const address = upstream;
+    const primary = current.webContents.session;
+    try {
+      await signInHandover({
+        store, upstream: address.href, origin: gateway.origin, primary, openBackup,
+        stageLogin: async () => {
+          const stagedGateway = await createStagingGateway(() => address);
+          const stagedSession = electronSession.fromPartition("zenstream-sign-in-" + randomUUID());
+          try {
+            const stage = await stageAuthentication({
+              session: stagedSession, origin: stagedGateway.origin, windowHeader,
+              windowKey: stagedGateway.key, credentials: { username, password },
+              signal: AbortSignal.timeout(30000),
+            });
+            const dispose = stage.dispose;
+            stage.dispose = async () => { try { await dispose(); } finally { stagedGateway.close(); } };
+            return stage;
+          } catch (error) {
+            stagedGateway.close();
+            throw error;
+          }
+        },
+        assertCurrent: () => {
+          verify(event);
+          if (window !== current || service !== currentService || upstream !== address)
+            throw new Error("The sign-in window changed.");
+        },
+        assertAcknowledgement: () => { throw new Error("A fresh renderer must acknowledge sign-in."); },
+        enterQuarantine: () => { currentService.beginSignInHandover(); gateway.disconnect(); },
+        synchronizeProfile: () => currentService.synchronizeSignInHandover(),
+        leaveQuarantine: () => currentService.finishSignInHandover(),
+        promote: promoteCookies, recover: recoverCookies, acknowledge: acknowledgeCookies, cleanupBackups,
+      });
+      // The old renderer must be destroyed before the new account can be exposed.
+      setImmediate(() => {
+        void openWindow(address).catch((error) => {
+          diagnostics?.record("main.handover-failed", { code: errorCode(error) });
+          dialog.showErrorBox("Could not finish sign-in", "Restart ZenStream to resume sign-in.");
+        }).finally(() => { switching = false; });
+      });
+      return true;
+    } catch (error) {
+      switching = false;
+      throw error;
+    }
+  });
+  ipcMain.handle("auth:pending", (event) => {
+    verify(event);
+    if (!upstream || handoverWindowId !== event.sender.id) return null;
+    const pending = pendingAcknowledgement(store, upstream.href);
+    if (!pending) return null;
+    const { cookies: _cookies, ...publicPending } = pending;
+    return publicPending;
+  });
+  let acknowledgement;
+  let completedAcknowledgement;
+  ipcMain.handle("auth:acknowledge", async (event, nonce) => {
+    verify(event);
+    if (completedAcknowledgement?.windowId === event.sender.id && completedAcknowledgement.nonce === nonce)
+      return;
+    if (!upstream || handoverWindowId !== event.sender.id || !service)
+      throw new Error("Account handover is unavailable.");
+    if (acknowledgement) {
+      if (acknowledgement.windowId !== event.sender.id || acknowledgement.nonce !== nonce)
+        throw new Error("Another account handover is in progress.");
+      return acknowledgement.promise;
+    }
+    const pending = pendingAcknowledgement(store, upstream.href);
+    if (!pending || pending.nonce !== nonce)
+      throw new Error("Account handover does not match.");
+    const current = window;
+    const currentService = service;
+    const address = upstream.href;
+    const primary = current.webContents.session;
+    const promise = (async () => {
+      await acknowledgeCookies(store, address, pending, primary);
+      if (current !== window || currentService !== service || upstream?.href !== address)
+        throw new Error("The sign-in window changed.");
+      currentService.finishSignInHandover();
+      completedAcknowledgement = { windowId: event.sender.id, nonce };
+      handoverWindowId = undefined;
+      void cleanupBackups({ store, upstream: address, primary, openBackup }).catch(() => {});
+    })();
+    acknowledgement = { windowId: event.sender.id, nonce, promise };
+    try { return await promise; } finally { acknowledgement = undefined; }
+  });
   ipcMain.handle("diagnostics:state", (event, verbose) => {
     verify(event);
     if (typeof verbose === "boolean") {
@@ -322,7 +443,7 @@ function installBridge() {
   ipcMain.handle("server:connect", async (event, value, name) => {
     if (verify(event).pathname !== "/connect")
       return { error: "Open the server setup screen first." };
-    if (switching || folderPending)
+    if (switching || folderPending || service?.handoverPending)
       return { error: "ZenStream is already connecting." };
     switching = true;
     try {
@@ -379,7 +500,7 @@ async function launch() {
     createGateway(
       () => upstream,
       () => webOrigin,
-      () => service?.offline === true,
+      () => service?.offline === true || service?.handoverPending === true,
       fallbackPort,
       () => activeWindowKey,
       development,
@@ -542,6 +663,13 @@ async function openWindow(address) {
       event.preventDefault();
   });
   const browserSession = current.webContents.session;
+  handoverWindowId = undefined;
+  if (address) {
+    const openBackup = async (name) => electronSession.fromPartition(name);
+    await recoverCookies({ store, upstream: address.href, origin: gateway.origin, primary: browserSession, openBackup });
+    if (pendingAcknowledgement(store, address.href)) handoverWindowId = current.webContents.id;
+    void cleanupBackups({ store, upstream: address.href, primary: browserSession, openBackup }).catch(() => {});
+  }
   browserSession.webRequest.onBeforeSendHeaders(
     { urls: ["http://127.0.0.1/*", "ws://127.0.0.1/*"] },
     (details, done) => {
@@ -588,9 +716,9 @@ async function openWindow(address) {
           current.webContents.send("downloads:change", snapshot);
         }
       },
-      inventoryUnavailable: () => {
+      inventoryUnavailable: (_error, detail) => {
         if (!current.isDestroyed() && window === current)
-          current.webContents.send("downloads:inventory-error");
+          current.webContents.send("downloads:inventory-error", detail);
       },
     });
     await service.probe();

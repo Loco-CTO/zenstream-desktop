@@ -34,6 +34,9 @@ contextBridge.exposeInMainWorld("zenstreamDesktop", {
     report: (kind, reason) => ipcRenderer.send("diagnostics:renderer", kind, reason),
   },
   serverAddress: () => ipcRenderer.invoke("server:address"),
+  signIn: (username, password) => ipcRenderer.invoke("auth:sign-in", username, password),
+  pendingSignIn: () => ipcRenderer.invoke("auth:pending"),
+  acknowledgeSignIn: (nonce) => ipcRenderer.invoke("auth:acknowledge", nonce),
   updatePreferences: {
     snapshot: () => ipcRenderer.invoke("desktop-updates:snapshot"),
     configure: (value) =>
@@ -68,10 +71,11 @@ contextBridge.exposeInMainWorld("zenstreamDesktop", {
   expireAuthentication: (accountId) =>
     ipcRenderer.invoke("downloads:expireAuthentication", accountId),
   onInventoryError: (callback) => {
-    const listener = () => callback();
+    const listener = (_event, detail) => callback(detail);
     ipcRenderer.on("downloads:inventory-error", listener);
     return () => ipcRenderer.removeListener("downloads:inventory-error", listener);
   },
+  prepareLogout: () => ipcRenderer.invoke("downloads:prepareLogout"),
   lock: () => ipcRenderer.invoke("downloads:lock"),
   appScaling: {
     get: () => ipcRenderer.invoke("app-scale:get"),

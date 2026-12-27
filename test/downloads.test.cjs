@@ -176,6 +176,13 @@ test("transient failures debounce, recovery restores the profile and rejection l
   status = 200;
   await client.probe();
   assert.equal(client.snapshot().authenticated, true);
+  await client.setOffline(true);
+  status = 403;
+  await client.setOffline(false);
+  assert.equal(client.snapshot().profile, null, "a rejected account must be locked");
+  status = 200;
+  await client.probe();
+  assert.equal(client.snapshot().authenticated, true);
   account = "new-user";
   capabilities = 503;
   await client.probe();
@@ -199,13 +206,16 @@ test("downloads resume from disk and play with subtitles after restarting offlin
   });
   const address = await listen(server);
   const directory = await mkdtemp(join(tmpdir(), "zenstream-downloads-"));
+  let cookiePresent = true;
   const settings = {
     upstream: new URL(address),
     origin: address,
     directory,
     changed() {},
     cookies: {
-      get: async () => [{ name: "zenstream-session", value: "preview-only" }],
+      get: async () => cookiePresent ? [{ name: "zenstream-session", value: "preview-only" }] : [],
+      remove: async () => { cookiePresent = false; },
+      flushStore: async () => {},
     },
   };
   const desktop = new DesktopDownloads(settings);
@@ -316,6 +326,7 @@ test("downloads resume from disk and play with subtitles after restarting offlin
     200,
   );
   await restored.lock();
+  assert.equal(cookiePresent, false);
   assert.equal(restored.snapshot().pendingSync, 0);
   assert.equal(restored.snapshot().entries.length, 0);
   assert.equal((await restored.local(new Request(entry.url))).status, 404);
