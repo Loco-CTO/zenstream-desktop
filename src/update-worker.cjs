@@ -47,7 +47,7 @@ async function runExtractor(executable) {
   try {
     await new Promise((done, fail) => {
       child.once("error", fail);
-      child.once("exit", (code) => code === 0 ? done() : fail(new Error("Update extraction failed.")));
+      child.once("exit", (code) => code === 0 ? done() : fail(new Error(`Update extraction exited with status ${code}.`)));
     });
   } finally { clearTimeout(timeout); }
 }
@@ -200,6 +200,7 @@ async function worker(app, id) {
   let attempt;
   let restarted;
   let safeToClear = false;
+  let operation = "validate-install-location";
   try {
     attempt = await replacement({ installation: task.installation, transaction: directory, id,
       protectedPaths: [profile, ...task.roots] });
@@ -219,37 +220,45 @@ async function worker(app, id) {
       transition("restored");
       return;
     }
+    operation = "verify-manifest";
     const descriptor = verifyUpdateManifest(Buffer.from(task.manifest, "base64"),
       Buffer.from(task.signature, "base64"), trust, { ...task.expected, now: Date.now() });
     if (descriptor.layout !== "staged-nsis-v1") throw new Error("Unsupported update package layout.");
     const packages = join(directory, "package");
     const installer = join(packages, descriptor.name);
+    operation = "verify-setup-signature";
     await verifyInstallerFile(installer, descriptor);
     await windows.verifyPublisher(process.execPath, installer);
     const previousStage = await read(join(directory, "worker.json")).catch(() => null);
     if (previousStage?.status !== "ready") {
+      operation = "extract-application";
       await writeFile(join(packages, ".zenstream-update-staging"), "", { flag: "wx" });
       await runExtractor(installer);
     }
     const payload = join(packages, "app-payload");
+    operation = "verify-extracted-application";
     const build = await read(join(payload, "resources", "renderer-build.json"));
     if (build.desktopVersion !== descriptor.version || build.webVersion !== descriptor.webVersion ||
         build.webSha !== descriptor.webCommit) throw new Error("Extracted version does not match the signed package.");
     await windows.verifyPublisher(process.execPath, join(payload, task.executable));
     if (previousStage?.status !== "ready") {
+      operation = "stage-application-binaries";
       await mkdir(attempt.candidate);
       await cp(payload, attempt.candidate, { recursive: true, errorOnExist: true, force: false });
     }
     transition("waiting");
     await writeRecord(join(directory, "worker.json"), { status: "ready" });
+    operation = "wait-for-desktop-exit";
     await until(async () => {
       const command = await read(join(directory, "continue.json")).catch(() => null);
       if (command?.install === false) throw new Error("Application cancelled the update handoff.");
       return command?.install === true && (await ownership.owner(active)) === id && !ownership.alive(task.pid);
     }, 45000, "Desktop did not close for the update.");
     transition("installing");
+    operation = "replace-binaries";
     await attempt.replace();
     transition("restarting");
+    operation = "start-replacement";
     restarted = await launch([`--zenstream-update-start=${id}`]);
     await until(async () => {
       if (restarted.exitCode !== null || restarted.signalCode !== null) throw new Error("The updated app exited during startup.");
@@ -257,13 +266,17 @@ async function worker(app, id) {
       return receipt?.pid === restarted.pid && receipt?.version === descriptor.version;
     }, 45000, "The updated app did not acknowledge startup.");
     transition("verifying");
+    operation = "confirm-registration";
     await windows.setVersion(descriptor.version);
     await attempt.confirm();
     restarted.unref();
     safeToClear = true;
     transition("complete");
   } catch (error) {
-    await writeRecord(join(directory, "worker.json"), { status: "failed" }).catch(() => {});
+    await writeRecord(join(directory, "worker.json"), {
+      status: "failed", operation, code: error.code,
+      message: String(error.message).slice(0, 700),
+    }).catch(() => {});
     const phase = await attempt?.phase().catch(() => "unknown");
     if (phase && phase !== "verified") {
       transition("restoring");

@@ -242,6 +242,8 @@ async function testUpgrade(executable, profile, directory, evidence) {
     const completed = await requireEventually(async () => {
       const failure = await readFile(join(evidence, "handoff-failure.json"), "utf8").catch(() => null);
       if (failure) return { failure };
+      const runtime = await readFile(join(workerProfile, "worker.json"), "utf8").catch(() => null);
+      if (runtime && JSON.parse(runtime).status === "failed") return { failure: runtime };
       const view = await updatePage(workerProfile);
       if (!view) return false;
       const phase = await evaluate(view, "document.querySelector('h1')?.textContent");
