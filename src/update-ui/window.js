@@ -72,6 +72,16 @@ const progress = document.querySelector("progress");
 const busyPhases = new Set(["preparing", "waiting", "installing", "restarting", "verifying", "restoring"]);
 const windowClose = element("window-close");
 const windowMinimize = element("window-minimize");
+const layout = document.querySelector(".window-body");
+const content = document.querySelector("main");
+const layoutObserver = new ResizeObserver(() => {
+  const extra = Math.ceil(content.getBoundingClientRect().height - layout.clientHeight);
+  if (extra > 1) void api.fit(window.innerHeight + extra + 2).then((fits) => {
+    if (!fits) layout.classList.add("compact");
+  }).catch(() => {});
+});
+layoutObserver.observe(layout);
+layoutObserver.observe(content);
 windowClose.onclick = api.close;
 windowClose.title = copy.close;
 windowClose.setAttribute("aria-label", copy.close);

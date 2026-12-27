@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld("updateUI", {
   apply: () => request("apply"),
   close: () => request("close"),
   minimize: () => request("minimize"),
+  fit: (height) => request("fit", height),
   configureSetup: () => request("configureSetup"),
   installSetup: (value) => request("installSetup", value),
   finishSetup: (launch) => request("finishSetup", launch),

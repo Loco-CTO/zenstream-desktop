@@ -48,11 +48,7 @@ body {
 }
 .window-controls button.close::before { transform: translate(-50%, -50%) rotate(45deg); }
 .window-controls button.close::after { transform: translate(-50%, -50%) rotate(-45deg); }
-.window-body { overflow: auto; }
-.window-body::-webkit-scrollbar { width: 7px; height: 7px; }
-.window-body::-webkit-scrollbar-track { background: transparent; }
-.window-body::-webkit-scrollbar-thumb { background: #474747; border: 1px solid var(--background, #080808); border-radius: 8px; }
-.window-body::-webkit-scrollbar-thumb:hover { background: #686868; }
+.window-body { overflow: clip; }
 main { padding: 24px 32px; min-height: 100%; display: flex; flex-direction: column; gap: 20px; }
 header { display: flex; gap: 10px; align-items: center; font-size: 17px; font-weight: 650; }
 section { flex: 1; }
@@ -89,3 +85,15 @@ button:hover { background-color: #262626; }
 #primary:hover { background-color: #ddd; }
 button:focus-visible { outline: 2px solid #c4b5fd; outline-offset: 3px; }
 button:disabled { opacity: 0.55; cursor: progress; }
+
+@media (max-height: 440px), (max-width: 465px) {
+  main { padding: 16px 24px; gap: 12px; }
+  h1 { font-size: 22px; }
+  #setup-fields, dl, #meter { margin-top: 12px; }
+  dl { gap: 10px 18px; }
+}
+.compact main { padding: 12px 16px; gap: 8px; }
+.compact h1 { font-size: 20px; }
+.compact #setup-fields, .compact dl, .compact #meter { margin-top: 8px; }
+.compact #setup-fields { gap: 5px; }
+.compact footer { gap: 6px; }

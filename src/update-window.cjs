@@ -1,4 +1,4 @@
-const { BrowserWindow, ipcMain } = require("electron");
+const { BrowserWindow, ipcMain, screen } = require("electron");
 const { randomUUID } = require("node:crypto");
 const { realpathSync } = require("node:fs");
 const { join } = require("node:path");
@@ -21,14 +21,14 @@ function createUpdateWindow({ parent, icon, locale = "en", actions, setup = fals
   const page = join(process.resourcesPath, "update-ui", "index.html");
   const source = canonicalFile(page);
   const channel = `desktop-update-window:${randomUUID()}`;
+  const { workAreaSize } = parent ? screen.getDisplayMatching(parent.getBounds()) : screen.getPrimaryDisplay();
   const window = new BrowserWindow({
     parent,
     frame: false,
     show: false,
-    width: 560,
-    height: setup ? 535 : 420,
-    minWidth: 400,
-    minHeight: setup ? 470 : 365,
+    width: Math.min(workAreaSize.width, 560),
+    height: Math.min(workAreaSize.height, setup ? 535 : 420),
+    resizable: false,
     maximizable: false,
     backgroundColor: "#080808",
     title: "ZenStream",
@@ -51,6 +51,16 @@ function createUpdateWindow({ parent, icon, locale = "en", actions, setup = fals
     }
     if (action === "close") return window.close();
     if (action === "minimize") return window.minimize();
+    if (action === "fit" && Number.isSafeInteger(value) && value > 0) {
+      const bounds = window.getBounds();
+      const { workArea } = screen.getDisplayMatching(bounds);
+      const height = Math.min(value, workArea.height);
+      if (height > bounds.height) {
+        const y = Math.max(workArea.y, Math.min(bounds.y, workArea.y + workArea.height - height));
+        window.setBounds({ ...bounds, y, height });
+      }
+      return height >= value;
+    }
     if (!["snapshot", "download", "cancel", "apply", "configureSetup", "installSetup", "finishSetup"].includes(action) || !actions[action]) {
       throw new Error("Invalid update window action.");
     }
