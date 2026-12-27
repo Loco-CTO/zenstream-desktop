@@ -39,6 +39,12 @@ const events = Object.freeze({
   "local.music-interrupted": "warn",
   "local.protocol-failed": "warn",
   "local.filesystem-failed": "warn",
+  "pip.topmost-opened": "info",
+  "pip.topmost-closed": "info",
+  "pip.topmost-unavailable": "warn",
+  "pip.topmost-mismatch": "warn",
+  "pip.topmost-restored": "info",
+  "pip.topmost-failed": "warn",
   "updates.action": "info",
 });
 const allowedCodes = new Set([
@@ -118,6 +124,12 @@ function auditFields(data) {
   if (states.has(data.state)) fields.state = data.state;
   if (operations.has(data.operation)) fields.operation = data.operation;
   if (reasons.has(data.reason)) fields.reason = data.reason;
+  if (typeof data.electronTopmost === "boolean")
+    fields.electronTopmost = data.electronTopmost;
+  if (typeof data.nativeTopmost === "boolean")
+    fields.nativeTopmost = data.nativeTopmost;
+  if (typeof data.nativeTopmostAfter === "boolean")
+    fields.nativeTopmostAfter = data.nativeTopmostAfter;
   if (typeof data.scope === "string" && id.test(data.scope))
     fields.scope = data.scope;
   return fields;

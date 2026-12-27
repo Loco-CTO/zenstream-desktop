@@ -25,5 +25,8 @@
     "electron-updater": {
       "semver": "7.8.6"
     }
+  },
+  "optionalDependencies": {
+    "koffi": "3.5.1"
   }
 }

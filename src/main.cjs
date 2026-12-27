@@ -715,7 +715,9 @@ function configureWindow(current, address, key) {
   taskbarPlayback =
     process.platform === "win32" ? createTaskbarPlayback(current) : undefined;
   const contentsId = current.webContents.id;
-  installPictureInPicture(current, gateway.origin);
+  installPictureInPicture(current, gateway.origin, (event, data) => {
+    diagnostics?.record(event, data, { interval: 1000 });
+  });
   appScaling.attach(current.webContents);
   const syncFullscreen = () => {
     current.webContents.send("window:fullscreen", current.isFullScreen());

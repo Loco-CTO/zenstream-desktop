@@ -26,6 +26,13 @@ test("diagnostics export includes only structured, allowlisted fields", async (t
     mediaUrl: "https://private.invalid/media",
     code: "fixture-secret",
   });
+  logger.record("pip.topmost-restored", {
+    electronTopmost: true,
+    nativeTopmost: false,
+    nativeTopmostAfter: true,
+    windowTitle: "fixture-secret",
+    windowHandle: "fixture-secret",
+  });
   logger.record(
     "inventory.changed",
     { before: 2, after: 3 },
@@ -57,6 +64,16 @@ test("diagnostics export includes only structured, allowlisted fields", async (t
     webVersion: "1.13.0",
   });
   assert.doesNotMatch(lines, /fixture-secret|private\.invalid|Cookie|password/);
+  assert.deepEqual(
+    events
+      .filter(({ event }) => event === "pip.topmost-restored")
+      .map(({ electronTopmost, nativeTopmost, nativeTopmostAfter }) => [
+        electronTopmost,
+        nativeTopmost,
+        nativeTopmostAfter,
+      ]),
+    [[true, false, true]],
+  );
   assert.deepEqual(
     events
       .filter(({ severity }) => severity === "debug")
