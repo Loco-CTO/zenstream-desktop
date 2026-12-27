@@ -809,6 +809,7 @@ class DesktopDownloads {
         serverId: info.serverInstanceId,
       };
       this.supported = info.profiles ?? [];
+      this.desktopSyncContinuity = info.desktopSyncContinuity === true;
       this.clockOffset = Number.isFinite(Date.parse(info.serverTime))
         ? Date.parse(info.serverTime) - Date.now()
         : null;
@@ -1832,11 +1833,11 @@ class DesktopDownloads {
       positionSeconds: Math.min(position, duration),
       durationSeconds: duration,
     };
-    const current = this.store.get("sync:" + scope, {
-      deviceId: randomUUID(),
+    const current = this.store.get("sync:" + scope, null) ?? {
+      deviceId: this.store.installationDeviceId(this.upstream.href),
       sequence: 0,
       pending: [],
-    });
+    };
     const draft = {
       targetId: entry.itemId,
       kind: complete ? "complete" : "checkpoint",
@@ -1879,11 +1880,11 @@ class DesktopDownloads {
       return;
     const { scope, serverId } = this.profile;
     const key = "sync:" + scope;
-    const state = this.store.get(key, {
-      deviceId: randomUUID(),
+    const state = this.store.get(key, null) ?? {
+      deviceId: this.store.installationDeviceId(this.upstream.href),
       sequence: 0,
       pending: [],
-    });
+    };
     const controller = new AbortController();
     this.syncController = controller;
     try {
@@ -1929,6 +1930,7 @@ class DesktopDownloads {
         new Set(operations.map((operation) => operation.sequence)).size !== operations.length
       ) throw new Error("Invalid account sync batch.");
       const acknowledged = new Set();
+      let newestAcknowledgement;
       for (const acknowledgement of result.acknowledgements) {
         const operation = acknowledgement && expected.get(acknowledgement.id);
         if (
@@ -1939,16 +1941,42 @@ class DesktopDownloads {
           !terminal.has(acknowledgement.outcome)
         ) throw new Error("Invalid account sync acknowledgement.");
         acknowledged.add(acknowledgement.id);
+        if (!newestAcknowledgement || acknowledgement.sequence > newestAcknowledgement.sequence)
+          newestAcknowledgement = acknowledgement;
       }
-      this.store.set("epochs:" + scope, {
-        historyEpoch: result.historyEpoch,
-        privacyEpoch: result.privacyEpoch,
-      });
       const latest = this.store.get(key, state);
+      if (latest.deviceId !== state.deviceId) return;
       latest.pending = latest.pending.filter((x) => !acknowledged.has(x.id));
-      this.store.set(key, latest);
+      if (newestAcknowledgement) {
+        const { sequence, id, continuityProof } = newestAcknowledgement;
+        if (typeof continuityProof === "string" && /^[a-f0-9]{64}$/.test(continuityProof))
+          latest.continuity = { sequence, operationId: id, continuityProof };
+        else delete latest.continuity;
+      }
+      this.store.transaction(() => {
+        this.store.set("epochs:" + scope, {
+          historyEpoch: result.historyEpoch,
+          privacyEpoch: result.privacyEpoch,
+        });
+        this.store.set(key, latest);
+      });
       if (acknowledged.size && !this.stopped && this.profile?.scope === scope)
         this.emit();
+      if (this.desktopSyncContinuity && this.authenticated && this.profile?.scope === scope &&
+          !this.handoverPending && !this.offline && latest.pending.length === 0 &&
+          latest.continuity?.sequence === latest.sequence &&
+          latest.deviceId !== this.store.installationDeviceId(this.upstream.href) &&
+          this.boundTransferScope !== scope) {
+        signal.throwIfAborted();
+        const binding = await this.json("/api/account/consolidation-device-binding", signal, {
+          serverInstanceId: serverId,
+          syncDeviceId: latest.deviceId,
+          ...latest.continuity,
+        });
+        if (binding?.version === 1 && binding.bound === true &&
+            binding.serverInstanceId === serverId && binding.syncDeviceId === latest.deviceId)
+          this.boundTransferScope = scope;
+      }
     } catch {
       // Preserve assigned operation identities for idempotent retries.
     } finally {

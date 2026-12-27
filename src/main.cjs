@@ -302,7 +302,15 @@ function installBridge() {
           try {
             const stage = await stageAuthentication({
               session: stagedSession, origin: stagedGateway.origin, windowHeader,
-              windowKey: stagedGateway.key, credentials: { username, password },
+              windowKey: stagedGateway.key, credentials: {
+                username, password,
+                device: {
+                  deviceId: store.installationDeviceId(address.href),
+                  deviceType: "desktop",
+                  clientName: "ZenStream Desktop",
+                  clientVersion: app.getVersion(),
+                },
+              },
               signal: AbortSignal.timeout(30000),
             });
             const dispose = stage.dispose;

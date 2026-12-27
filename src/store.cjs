@@ -1,6 +1,7 @@
 const { DatabaseSync } = require("node:sqlite");
 const { join } = require("node:path");
 const { mkdirSync } = require("node:fs");
+const { randomUUID } = require("node:crypto");
 
 class DownloadStore {
   constructor(directory) {
@@ -33,6 +34,15 @@ class DownloadStore {
         "INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
       )
       .run(key, JSON.stringify(value));
+  }
+
+  installationDeviceId(upstream) {
+    const key = "installation-device:" + upstream;
+    const existing = this.get(key, null);
+    if (typeof existing === "string" && existing) return existing;
+    const id = randomUUID();
+    this.set(key, id);
+    return id;
   }
 
   list(profile) {
