@@ -105,6 +105,8 @@ For faster local packaging, use `npm run dist:win -- --dir` before the smoke tes
 | Moving the download folder          | Choose whether to move existing files for all accounts and servers or keep them in place. A move pauses transfers and needs enough free space for a copy.         |
 | A Web change is missing             | Check **Settings → Versions** for the packaged revisions. Installed apps receive Web changes through a Desktop update.                                            |
 
+Use **Settings → Desktop → Diagnostics** to open the logs folder or export a sanitized compressed JSON Lines archive. Diagnostics are also available from download settings while offline. Windows keeps the rolling logs under `%APPDATA%\zenstream-desktop\logs`. They are limited to four 512 KiB files, plus a small fatal-process record, and files older than seven days are removed when logging starts. Verbose logging records extra inventory observations and can be turned off after reproducing a problem.
+
 ## Releases
 
 [Desktop releases](https://zenstream.dev/download/desktop/) follow the Web and Orchestrator compatibility line. The first public Windows release is planned for **v1.13.0**. Earlier Desktop builds were for testing.

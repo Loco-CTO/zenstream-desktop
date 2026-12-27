@@ -1,5 +1,12 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
+window.addEventListener("error", () =>
+  ipcRenderer.send("diagnostics:renderer", "renderer.exception"),
+);
+window.addEventListener("unhandledrejection", () =>
+  ipcRenderer.send("diagnostics:renderer", "renderer.rejection"),
+);
+
 window.addEventListener(
   "DOMContentLoaded",
   () => {
@@ -20,7 +27,16 @@ const build = process.argv.findLast((arg) =>
 );
 contextBridge.exposeInMainWorld("zenstreamDesktop", {
   build: build && JSON.parse(build.slice("--zenstream-build=".length)),
+  diagnostics: {
+    state: (verbose) => ipcRenderer.invoke("diagnostics:state", verbose),
+    open: () => ipcRenderer.invoke("diagnostics:open"),
+    export: () => ipcRenderer.invoke("diagnostics:export"),
+    report: (kind, reason) => ipcRenderer.send("diagnostics:renderer", kind, reason),
+  },
   serverAddress: () => ipcRenderer.invoke("server:address"),
+  signIn: (username, password) => ipcRenderer.invoke("auth:sign-in", username, password),
+  pendingSignIn: () => ipcRenderer.invoke("auth:pending"),
+  acknowledgeSignIn: (nonce) => ipcRenderer.invoke("auth:acknowledge", nonce),
   updatePreferences: {
     snapshot: () => ipcRenderer.invoke("desktop-updates:snapshot"),
     configure: (value) =>
@@ -38,6 +54,8 @@ contextBridge.exposeInMainWorld("zenstreamDesktop", {
   storage: (patch) => ipcRenderer.invoke("downloads:storage", patch),
   folder: (locale) => ipcRenderer.invoke("downloads:folder", locale),
   snapshot: () => ipcRenderer.invoke("downloads:snapshot"),
+  stageAccountTransfer: (operationId) =>
+    ipcRenderer.invoke("downloads:stageAccountTransfer", operationId),
   enqueue: (item) => ipcRenderer.invoke("downloads:enqueue", item),
   followSeries: (id, enabled) =>
     ipcRenderer.invoke("downloads:followSeries", id, enabled),
@@ -52,6 +70,14 @@ contextBridge.exposeInMainWorld("zenstreamDesktop", {
     ),
   settings: (quality) => ipcRenderer.invoke("downloads:settings", quality),
   offline: (enabled) => ipcRenderer.invoke("downloads:offline", enabled),
+  expireAuthentication: (accountId) =>
+    ipcRenderer.invoke("downloads:expireAuthentication", accountId),
+  onInventoryError: (callback) => {
+    const listener = (_event, detail) => callback(detail);
+    ipcRenderer.on("downloads:inventory-error", listener);
+    return () => ipcRenderer.removeListener("downloads:inventory-error", listener);
+  },
+  prepareLogout: () => ipcRenderer.invoke("downloads:prepareLogout"),
   lock: () => ipcRenderer.invoke("downloads:lock"),
   appScaling: {
     get: () => ipcRenderer.invoke("app-scale:get"),
