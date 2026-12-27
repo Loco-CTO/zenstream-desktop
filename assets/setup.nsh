@@ -46,7 +46,11 @@
 
 !macro customFinishPage
   Function ZenStreamLaunchInstalledApp
-    !insertmacro StartApp
+    StrCpy $1 ""
+    ${If} ${isUpdated}
+      StrCpy $1 "--updated"
+    ${EndIf}
+    ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "$1"
   FunctionEnd
 
   !define MUI_FINISHPAGE_TITLE "ZenStream Desktop is ready"
