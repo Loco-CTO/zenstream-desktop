@@ -38,6 +38,19 @@ async function setVersion(version) {
   await reg("add", uninstall, "/v", "DisplayVersion", "/t", "REG_SZ", "/d", version, "/f");
 }
 
+async function setupRegistrations() {
+  const results = await Promise.all(["HKCU", "HKLM"].map(async (scope) => {
+    try {
+      const directory = await value(`${scope}\\Software\\${product}`, "InstallLocation");
+      return { scope, directory };
+    } catch (error) {
+      if (error.code !== 1) throw error;
+      return null;
+    }
+  }));
+  return results.filter(Boolean);
+}
+
 async function armRecovery(executable, id) {
   if (/["\r\n]/.test(executable)) {
     throw new Error("The update recovery path is invalid.");
@@ -76,4 +89,4 @@ async function stopStartedApplication(child) {
   });
 }
 
-module.exports = { installedVersion, setVersion, armRecovery, disarmRecovery, verifyPublisher, stopStartedApplication };
+module.exports = { installedVersion, setVersion, setupRegistrations, armRecovery, disarmRecovery, verifyPublisher, stopStartedApplication };

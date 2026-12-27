@@ -3,7 +3,7 @@ const { randomUUID } = require("node:crypto");
 const { join } = require("node:path");
 const { pathToFileURL } = require("node:url");
 
-function createUpdateWindow({ parent, icon, locale = "en", actions }) {
+function createUpdateWindow({ parent, icon, locale = "en", actions, setup = false }) {
   const page = join(process.resourcesPath, "update-ui", "index.html");
   const shortcut = pathToFileURL(page).href;
   const channel = `desktop-update-window:${randomUUID()}`;
@@ -11,9 +11,9 @@ function createUpdateWindow({ parent, icon, locale = "en", actions }) {
     parent,
     show: false,
     width: 560,
-    height: 420,
+    height: setup ? 535 : 420,
     minWidth: 400,
-    minHeight: 365,
+    minHeight: setup ? 470 : 365,
     backgroundColor: "#080808",
     autoHideMenuBar: true,
     title: "ZenStream",
@@ -29,16 +29,16 @@ function createUpdateWindow({ parent, icon, locale = "en", actions }) {
       nodeIntegration: false,
     },
   });
-  ipcMain.handle(channel, (event, action) => {
+  ipcMain.handle(channel, (event, action, value) => {
     if (event.sender !== window.webContents || event.senderFrame?.url !== shortcut ||
         event.sender.mainFrame !== event.senderFrame) {
       throw new Error("Invalid update window caller.");
     }
     if (action === "close") return window.close();
-    if (!["snapshot", "download", "cancel", "apply"].includes(action) || !actions[action]) {
+    if (!["snapshot", "download", "cancel", "apply", "configureSetup", "installSetup", "finishSetup"].includes(action) || !actions[action]) {
       throw new Error("Invalid update window action.");
     }
-    return actions[action]();
+    return actions[action](value);
   });
   window.webContents.on("will-navigate", (event) => event.preventDefault());
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));

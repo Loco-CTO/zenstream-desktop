@@ -1,5 +1,15 @@
 const strings = {
   en: {
+    "setup-welcome": ["Install ZenStream Desktop", "Connect to your server, stream your library, and play saved downloads."],
+    "setup-options": ["Installation options", "Choose where to install ZenStream Desktop."],
+    "setup-checking": ["Preparing installation", "Checking the destination and package."],
+    "setup-installing": ["Installing ZenStream Desktop", "Copying the application files and registering ZenStream with Windows."],
+    "setup-verifying": ["Verifying installation", "Checking the installed application and Windows registration."],
+    "setup-complete": ["ZenStream Desktop is ready", "Installation finished successfully."],
+    "setup-error": ["Setup can’t continue", "Windows has both a per-user and an all-users ZenStream installation. Resolve the duplicate registration before retrying."],
+    existing: "Setup found an existing installation. It will use the same location and installation scope.",
+    next: "Continue", finish: "Finish", startSetup: "Install", cancelSetup: "Cancel", launchSetup: "Launch ZenStream Desktop", scopeLabel: "Install for", user: "Only me", machine: "Anyone using this computer", directory: "Installation folder", version: "Version",
+    setupErrors: { destination: "Choose an empty application folder outside Windows and Setup directories.", data: "Choose a destination outside your ZenStream profile and download folders.", installation: "Setup couldn’t verify the installation. Check disk space and permissions, then retry." },
     available: ["Download update", "Download the new version to get it ready to install."],
     downloading: ["Downloading update", "You can keep using ZenStream while the download finishes."],
     ready: ["Update ready to install", "The download has been verified. ZenStream will close and reopen to finish updating."],
@@ -20,6 +30,16 @@ const strings = {
     stable: "Stable", preview: "Preview", download: "Download", retry: "Retry", cancel: "Cancel download", close: "Close", install: "Install and restart",
   },
   ja: {
+    "setup-welcome": ["ZenStream Desktop をインストール", "サーバーに接続して、ライブラリやダウンロード済みの作品を再生できます。"],
+    "setup-options": ["インストールの設定", "ZenStream Desktop のインストール先を選択してください。"],
+    "setup-checking": ["インストールの準備中", "インストール先とパッケージを確認しています。"],
+    "setup-installing": ["ZenStream Desktop をインストール中", "アプリのファイルをコピーし、ZenStream を Windows に登録しています。"],
+    "setup-verifying": ["インストールを確認中", "インストールされたアプリと Windows の登録を確認しています。"],
+    "setup-complete": ["ZenStream Desktop の準備ができました", "インストールが正常に完了しました。"],
+    "setup-error": ["セットアップを続行できません", "現在のユーザー用とすべてのユーザー用の ZenStream が登録されています。重複する登録を解消してから再試行してください。"],
+    existing: "既存のインストールが見つかりました。同じインストール先と対象ユーザーを使用します。",
+    next: "続ける", finish: "完了", startSetup: "インストール", cancelSetup: "キャンセル", launchSetup: "ZenStream Desktop を起動", scopeLabel: "対象ユーザー", user: "現在のユーザーのみ", machine: "このコンピューターのすべてのユーザー", directory: "インストール先", version: "バージョン",
+    setupErrors: { destination: "Windows やセットアップのフォルダー以外の空のフォルダーを選んでください。", data: "プロファイルやダウンロード先とは別のフォルダーを選んでください。", installation: "インストールを確認できませんでした。空き容量と権限を確認して、再試行してください。" },
     available: ["アップデートをダウンロード", "新しいバージョンをダウンロードして、インストールの準備をします。"],
     downloading: ["アップデートをダウンロード中", "ダウンロードが完了するまで、引き続き ZenStream をご利用いただけます。"],
     ready: ["インストールの準備ができました", "ダウンロードの検証が完了しました。更新を完了するために ZenStream を再起動します。"],
@@ -49,6 +69,7 @@ const element = (id) => document.getElementById(id);
 const progress = document.querySelector("progress");
 const busyPhases = new Set(["preparing", "waiting", "installing", "restarting", "verifying", "restoring"]);
 let actionPending = false;
+let previousSetupPhase;
 
 function button(id, label, action) {
   const control = element(id);
@@ -64,7 +85,47 @@ function text(id, value) {
   if (target.textContent !== value) target.textContent = value;
 }
 
+function renderSetup(state) {
+  const phase = state.status;
+  const [title, detail] = copy[phase];
+  const working = ["setup-checking", "setup-installing", "setup-verifying"].includes(phase);
+  const options = phase === "setup-options";
+  text("heading", title);
+  text("description", state.existing && ["setup-options", "setup-welcome"].includes(phase) ? copy.existing : detail);
+  element("versions").hidden = false;
+  element("current-label").parentElement.hidden = true;
+  element("channel-label").parentElement.hidden = true;
+  text("target-label", copy.version);
+  text("target", state.available);
+  element("meter").hidden = !working;
+  element("setup-fields").hidden = !options;
+  element("setup-launch").hidden = phase !== "setup-complete";
+  element("setup-error").hidden = !options || !state.error;
+  text("setup-error", copy.setupErrors[state.error] ?? "");
+  text("scope-label", copy.scopeLabel);
+  text("scope-user", copy.user);
+  text("scope-machine", copy.machine);
+  text("directory-label", copy.directory);
+  text("launch-label", copy.launchSetup);
+  const scope = element("scope");
+  const destination = element("directory");
+  if (options && previousSetupPhase !== phase && !state.error) {
+    scope.value = state.scope;
+    destination.value = state.directory;
+  }
+  previousSetupPhase = phase;
+  scope.disabled = state.existing;
+  destination.readOnly = state.existing;
+  scope.onchange = () => { destination.value = scope.value === "HKLM" ? state.systemDirectory : state.defaultDirectory; };
+  button("secondary", working || phase === "setup-complete" ? undefined : copy.cancelSetup, api.close);
+  if (phase === "setup-welcome") button("primary", copy.next, () => perform(api.configureSetup));
+  else if (options) button("primary", copy.startSetup, () => perform(() => api.installSetup({ scope: scope.value, directory: destination.value })));
+  else if (phase === "setup-complete") button("primary", copy.finish, () => perform(() => api.finishSetup(element("launch").checked)));
+  else button("primary", undefined, null);
+}
+
 function render(state) {
+  if (state.setup) return renderSetup(state);
   const phase = Array.isArray(copy[state.status]) ? state.status : "unavailable";
   const [title, detail] = copy[phase];
   text("heading", title);

@@ -20,6 +20,15 @@
         <div><dt id="target-label"></dt><dd id="target"></dd></div>
         <div><dt id="channel-label"></dt><dd id="channel"></dd></div>
       </dl>
+      <div id="setup-fields" hidden>
+        <label><span id="scope-label"></span><select id="scope">
+          <option value="HKCU" id="scope-user"></option>
+          <option value="HKLM" id="scope-machine"></option>
+        </select></label>
+        <label><span id="directory-label"></span><input id="directory" type="text" spellcheck="false" maxlength="180"></label>
+      </div>
+      <label id="setup-launch" hidden><input id="launch" type="checkbox" checked> <span id="launch-label"></span></label>
+      <p id="setup-error" role="alert" hidden></p>
       <div id="meter" hidden>
         <progress aria-labelledby="heading" max="100"></progress>
         <p id="bytes"></p>

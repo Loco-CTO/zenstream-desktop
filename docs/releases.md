@@ -17,6 +17,8 @@ For coordinated Preview staging, the repository owner can dispatch **Desktop** o
 
 ## Signing and updates
 
+Interactive Setup opens the ZenStream installation window from the package. It uses the same theme and controls as the updater. Users can review the version, choose an empty destination and install scope, or reinstall at the existing registered destination. The underlying NSIS installer still handles Windows registration, access elevation, and shortcuts. Managed installations can continue to call Setup with `/S`.
+
 Set the Desktop variable `ZENSTREAM_WINDOWS_PUBLISHER` to the signing certificate subject common name. Store `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD` as Actions secrets. Configuring the publisher requires signing. Verify the Setup executable and installed ZenStream.exe with PowerShell's `Get-AuthenticodeSignature` and confirm `publisherName` in `resources/app-update.yml`.
 
 Desktop builds with a project trust root verify the update manifest and installer using [the Desktop updater](../src/project-updates.cjs). Stable checks the latest published stable release. Preview also checks published candidates tied to the current Web Preview revision. Versions allows a manual check, download, cancellation, and installation. The legacy Authenticode path remains available to earlier signed configurations. Users upgrading from a build without the project trust root must first install a build that contains it.
