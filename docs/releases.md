@@ -17,9 +17,13 @@ For coordinated Preview staging, the repository owner can dispatch **Desktop** o
 
 ## Signing and updates
 
+Interactive Setup opens the ZenStream installation window from the package. It uses the same theme and controls as the updater. Users can review the version, choose an empty destination and install scope, or reinstall at the existing registered destination. The underlying NSIS installer still handles Windows registration, access elevation, and shortcuts. Managed installations can continue to call Setup with `/S`.
+
 Set the Desktop variable `ZENSTREAM_WINDOWS_PUBLISHER` to the signing certificate subject common name. Store `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD` as Actions secrets. Configuring the publisher requires signing. Verify the Setup executable and installed ZenStream.exe with PowerShell's `Get-AuthenticodeSignature` and confirm `publisherName` in `resources/app-update.yml`.
 
 Desktop builds with a project trust root verify the update manifest and installer using [the Desktop updater](../src/project-updates.cjs). Stable checks the latest published stable release. Preview also checks published candidates tied to the current Web Preview revision. Versions allows a manual check, download, cancellation, and installation. The legacy Authenticode path remains available to earlier signed configurations. Users upgrading from a build without the project trust root must first install a build that contains it.
+
+The per-user in-place updater additionally checks Authenticode against the installed publisher and requires the signed `staged-nsis-v1` installer layout. Setup extracts to a private staging folder before Desktop exits. The independent updater exchanges application directories on the installation volume, keeps the previous binaries for recovery, and changes the Windows registered version after the restarted Desktop confirms its bundled renderer started. The app profile and every configured download root must be outside the application directory. The updater currently requires an eligible per-user Windows registration. Per-machine access and upgrades across a signing publisher change require separate qualification.
 
 The Desktop workflow uses the `desktop-update-signing` environment. Its deployment allowlist permits the `main` branch. The signing job also checks the release event and runs only after the resolved installer build. Signing runs automatically for the existing draft-release process, with no environment reviewer gate. Only the signing step reads `DESKTOP_UPDATE_SIGNING_PRIVATE_KEY`. The separate draft job attaches the installer, blockmap and signed manifest in the same release. Keep the manifest and its binary signature with the exact installer and tag they describe.
 

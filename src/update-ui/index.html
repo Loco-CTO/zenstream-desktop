@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="window.css">
+  <script src="window.js" defer></script>
+  <title>ZenStream</title>
+</head>
+<body>
+  <div class="titlebar">
+    <span>ZenStream</span>
+    <div class="window-controls">
+      <button id="window-minimize" class="minimize" type="button"></button>
+      <button id="window-close" class="close" type="button"></button>
+    </div>
+  </div>
+  <div class="window-body">
+  <main>
+    <header><img src="icon.png" width="36" height="36" alt=""><span>ZenStream</span></header>
+    <section aria-labelledby="heading">
+      <h1 id="heading"></h1>
+      <p id="description" role="status"></p>
+      <dl id="versions" hidden>
+        <div><dt id="current-label"></dt><dd id="current"></dd></div>
+        <div><dt id="target-label"></dt><dd id="target"></dd></div>
+        <div><dt id="channel-label"></dt><dd id="channel"></dd></div>
+      </dl>
+      <div id="setup-fields" hidden>
+        <label><span id="scope-label"></span><select id="scope">
+          <option value="HKCU" id="scope-user"></option>
+          <option value="HKLM" id="scope-machine"></option>
+        </select></label>
+        <label><span id="directory-label"></span><input id="directory" type="text" spellcheck="false" maxlength="180"></label>
+      </div>
+      <label id="setup-launch" hidden><input id="launch" type="checkbox" checked> <span id="launch-label"></span></label>
+      <p id="setup-error" role="alert" hidden></p>
+      <div id="meter" hidden>
+        <progress aria-labelledby="heading" max="100"></progress>
+        <p id="bytes"></p>
+      </div>
+    </section>
+    <footer><button id="secondary" type="button" hidden></button><button id="primary" type="button" hidden></button></footer>
+  </main>
+  </div>
+</body>
+</html>

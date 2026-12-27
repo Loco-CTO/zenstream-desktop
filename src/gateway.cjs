@@ -1,5 +1,6 @@
 const http = require("node:http");
 const https = require("node:https");
+const { randomUUID } = require("node:crypto");
 const { pipeline } = require("node:stream");
 
 function serverUrl(value) {
@@ -35,6 +36,7 @@ async function createGateway(
   port,
   activeWindowKey,
   development = false,
+  allowedRequests = null,
 ) {
   let origin;
   const upstreamConnections = new Set();
@@ -58,6 +60,13 @@ async function createGateway(
     const incoming = new URL(request.url, origin);
     if (incoming.origin !== origin) return null;
     const api = isApi(incoming.pathname);
+    if (
+      allowedRequests &&
+      (!api ||
+        incoming.search ||
+        !allowedRequests.has(`${request.method} ${incoming.pathname}`))
+    )
+      return null;
     const key = activeWindowKey?.();
     if (
       api &&
@@ -168,4 +177,30 @@ async function createGateway(
   };
 }
 
-module.exports = { createGateway, listen, serverUrl, windowHeader };
+/** An isolated, keyed gateway used only for an explicit staged sign-in. */
+async function createStagingGateway(upstream) {
+  const key = randomUUID();
+  const allowed = new Set([
+    "POST /api/auth/browser-login",
+    "GET /api/auth/me",
+    "GET /api/offline/capabilities",
+  ]);
+  const gateway = await createGateway(
+    upstream,
+    () => undefined,
+    () => false,
+    0,
+    () => key,
+    false,
+    allowed,
+  );
+  return { ...gateway, key };
+}
+
+module.exports = {
+  createGateway,
+  createStagingGateway,
+  listen,
+  serverUrl,
+  windowHeader,
+};

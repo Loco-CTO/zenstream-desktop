@@ -1,5 +1,6 @@
 const { execFileSync } = require("node:child_process");
-const { appendFileSync } = require("node:fs");
+const { appendFileSync, readFileSync } = require("node:fs");
+const path = require("node:path");
 const web = "repos/Loco-CTO/zenstream";
 const api = (path) =>
   JSON.parse(
@@ -127,6 +128,15 @@ function hasRenderer(sha) {
   );
 }
 
+function verificationWebPin(event) {
+  if (event !== "pull_request") return "";
+  const file = path.resolve(__dirname, "../deploy/web-revision.txt");
+  const sha = readFileSync(file, "utf8").trim();
+  if (!/^[a-f0-9]{40}$/.test(sha) || !hasRenderer(sha))
+    throw Error("Invalid pinned Web revision for Desktop PR verification");
+  return sha;
+}
+
 if (require.main === module) {
   const {
     GITHUB_EVENT_NAME: event,
@@ -159,8 +169,9 @@ if (require.main === module) {
     ["push", "pull_request"].includes(event) ||
     process.env.VERIFY_ONLY === "true"
   ) {
-    let sha = api(web + "/commits/main").sha;
-    if (!hasRenderer(sha) && process.env.BOOTSTRAP_WEB_SHA) {
+    const pinned = verificationWebPin(event);
+    let sha = pinned || api(web + "/commits/main").sha;
+    if (!pinned && !hasRenderer(sha) && process.env.BOOTSTRAP_WEB_SHA) {
       sha = process.env.BOOTSTRAP_WEB_SHA;
       if (!/^[0-9a-f]{40}$/.test(sha) || !hasRenderer(sha))
         throw Error("Invalid bootstrap Web revision");

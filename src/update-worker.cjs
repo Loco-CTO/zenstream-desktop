@@ -1,0 +1,308 @@
+const { spawn } = require("node:child_process");
+const { randomBytes } = require("node:crypto");
+const { mkdir, readFile, readdir, writeFile } = require("node:fs/promises");
+// Electron's normal fs API treats app.asar as a mounted archive. An updater
+// has to copy the original archive bytes to preserve the executable's seal.
+const { cp, copyFile } = process.versions.electron
+  ? require("original-fs").promises
+  : require("node:fs/promises");
+const { basename, dirname, join, resolve } = require("node:path");
+const { setTimeout: wait } = require("node:timers/promises");
+const { createUpdateWindow } = require("./update-window.cjs");
+const { replacement, writeRecord } = require("./update-replacement.cjs");
+const ownership = require("./update-ownership.cjs");
+const windows = require("./update-windows.cjs");
+const trust = require("./update-trust.cjs");
+const { verifyUpdateManifest, verifyInstallerFile } = require("./update-verification.cjs");
+
+const name = "Updater.exe";
+const idPattern = /^[a-f0-9]{32}$/;
+const runtimeFile = /^(?:[\w-]+\.(?:dll|pak|bin|dat)|vk_swiftshader_icd\.json)$/i;
+const updates = (profile) => join(profile, "updates");
+const read = async (path) => JSON.parse(await readFile(path, "utf8"));
+
+async function until(check, timeout, message) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await wait(150);
+  }
+  throw new Error(message);
+}
+
+async function start(executable, args, options) {
+  const child = spawn(executable, args, options);
+  await new Promise((done, fail) => {
+    child.once("spawn", done);
+    child.once("error", fail);
+  });
+  return child;
+}
+
+async function runExtractor(executable) {
+  const child = spawn(executable, ["--zenstream-extract-update"], {
+    cwd: dirname(executable), stdio: "ignore", windowsHide: true,
+  });
+  const timeout = setTimeout(() => child.kill(), 180000);
+  try {
+    await new Promise((done, fail) => {
+      child.once("error", fail);
+      child.once("exit", (code) => code === 0 ? done() : fail(new Error(`Update extraction exited with status ${code}.`)));
+    });
+  } finally { clearTimeout(timeout); }
+}
+
+async function copyRuntime(from, to) {
+  for (const file of await readdir(from)) {
+    if (runtimeFile.test(file)) await cp(join(from, file), join(to, file), { errorOnExist: true });
+  }
+  await cp(join(from, "locales"), join(to, "locales"), { recursive: true });
+  await mkdir(join(to, "resources"));
+  await copyFile(join(from, "resources", "app.asar"), join(to, "resources", "app.asar"));
+  await cp(join(from, "resources", "update-ui"), join(to, "resources", "update-ui"), { recursive: true });
+}
+
+async function prepareHandoff({ profile, executable, installer, manifestBytes, signature, expected, roots, locale, canQuit }) {
+  const descriptor = verifyUpdateManifest(manifestBytes, signature, trust, expected);
+  if (descriptor.layout !== "staged-nsis-v1") throw new Error("This update does not support a safe in-place upgrade.");
+  const installation = dirname(executable);
+  if (await windows.installedVersion(installation) !== expected.installedVersion) {
+    throw new Error("The installed version could not be confirmed in Windows.");
+  }
+  await windows.verifyPublisher(executable, installer);
+  const area = updates(profile);
+  await mkdir(area, { recursive: true });
+  const active = ownership.ownershipFile(profile);
+  const id = randomBytes(16).toString("hex");
+  await ownership.reserve(active, id);
+  const directory = join(area, id);
+  const worker = join(directory, name);
+  let recoveryArmed = false;
+  try {
+    await mkdir(directory);
+    await cp(executable, worker, { errorOnExist: true });
+    await copyRuntime(installation, directory);
+    await writeRecord(join(directory, "handoff.json"), {
+      pid: process.pid, installation, executable: basename(executable), roots, locale,
+      expected, manifest: manifestBytes.toString("base64"), signature: signature.toString("base64"),
+    });
+    const packages = join(directory, "package");
+    await mkdir(packages);
+    await cp(installer, join(packages, descriptor.name), { errorOnExist: true });
+    const child = await start(worker, [`--zenstream-update-worker=${id}`], {
+      cwd: directory, detached: true, stdio: "ignore",
+    });
+    child.unref();
+    await until(async () => {
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error("The update window exited early.");
+      const state = await read(join(directory, "worker.json")).catch(() => null);
+      if (state?.status === "failed") throw new Error("The update package could not be prepared.");
+      return state?.status === "ready";
+    }, 240000, "The independent updater did not become ready.");
+    if (!canQuit()) throw new Error("Desktop storage changed while the update was being prepared.");
+    await windows.armRecovery(worker, id);
+    recoveryArmed = true;
+    await writeRecord(join(directory, "continue.json"), { install: true });
+  } catch (error) {
+    await writeRecord(join(directory, "continue.json"), { install: false }).catch(() => {});
+    if (recoveryArmed) await windows.disarmRecovery().catch(() => {});
+    await ownership.release(active, id);
+    throw error;
+  }
+}
+
+function workerLocation(profile, id) {
+  if (!idPattern.test(id ?? "")) throw new Error("Invalid update ID.");
+  return join(updates(profile), id);
+}
+
+async function resumeOnLaunch(app) {
+  const profile = process.env.ZENSTREAM_DESKTOP_USER_DATA
+    ? resolve(process.env.ZENSTREAM_DESKTOP_USER_DATA)
+    : join(app.getPath("appData"), "zenstream-desktop");
+  const active = ownership.ownershipFile(profile);
+  const id = await ownership.owner(active);
+  if (!id) return false;
+  const setupPid = ownership.setupOwner(id);
+  if (setupPid) {
+    if (!ownership.alive(setupPid)) {
+      await ownership.release(active, id);
+      return false;
+    }
+    app.quit();
+    return true;
+  }
+  const directory = workerLocation(profile, id);
+  const phase = await read(join(directory, "replacement.json")).catch(() => null);
+  const command = await read(join(directory, "continue.json")).catch(() => null);
+  if (phase?.phase === "verified" || phase?.phase === "restored") return false;
+  if (phase?.phase === "verifying" && process.argv.includes(`--zenstream-update-start=${id}`)) return false;
+  const task = await read(join(directory, "handoff.json")).catch(() => null);
+  if (!command?.install && !phase) {
+    if (!task || !ownership.alive(task.pid)) {
+      await windows.disarmRecovery().catch(() => {});
+      await ownership.release(active, id);
+    }
+    return false;
+  }
+  const helper = join(directory, name);
+  await windows.verifyPublisher(process.execPath, helper);
+  const child = await start(helper, [`--zenstream-update-worker=${id}`], {
+    cwd: directory, detached: true, stdio: "ignore",
+  });
+  child.unref();
+  app.quit();
+  return true;
+}
+
+async function acknowledgeStartup(app, id) {
+  const profile = app.getPath("userData");
+  const directory = workerLocation(profile, id);
+  if ((await readFile(join(updates(profile), "active"), "utf8")) !== id) return;
+  const task = await read(join(directory, "handoff.json"));
+  if (resolve(process.execPath).toLowerCase() !== join(task.installation, task.executable).toLowerCase() ||
+      app.getVersion() !== task.expected.version) return;
+  await writeRecord(join(directory, "started.json"), { version: app.getVersion(), pid: process.pid });
+}
+
+async function worker(app, id) {
+  if (!app.isPackaged || process.platform !== "win32" || !idPattern.test(id ?? "")) throw new Error("Invalid updater context.");
+  const directory = dirname(process.execPath);
+  const profile = dirname(dirname(directory));
+  if (basename(process.execPath) !== name || resolve(directory) !== workerLocation(profile, id)) {
+    throw new Error("Invalid updater location.");
+  }
+  // Configure the separate worker profile before any asynchronous work lets
+  // Electron initialize Chromium's storage and debugger in the app profile.
+  app.setPath("userData", directory);
+  if (!app.requestSingleInstanceLock()) return app.quit();
+  const active = join(updates(profile), "active");
+  if ((await readFile(active, "utf8")) !== id) return app.quit();
+  const task = await read(join(directory, "handoff.json"));
+  await app.whenReady();
+  let status = "preparing";
+  const snapshot = () => ({ status, available: task.expected.version,
+    installedVersion: task.expected.installedVersion, channel: task.expected.channel });
+  const view = createUpdateWindow({
+    icon: join(process.resourcesPath, "update-ui", "icon.png"), locale: task.locale,
+    actions: { snapshot },
+  });
+  await view.ready;
+  const transition = (phase) => { status = phase; view.notify(snapshot()); };
+  const locked = () => !["complete", "restored", "failed"].includes(status);
+  view.window.on("close", (event) => { if (locked()) event.preventDefault(); });
+  view.window.once("closed", () => app.quit());
+  const launch = (args) => start(join(task.installation, task.executable), args, {
+    cwd: task.installation,
+    env: { ...process.env, ZENSTREAM_DESKTOP_USER_DATA: profile },
+    detached: true, stdio: "ignore",
+  });
+  let attempt;
+  let restarted;
+  let safeToClear = false;
+  let operation = "validate-install-location";
+  try {
+    attempt = await replacement({ installation: task.installation, transaction: directory, id,
+      protectedPaths: [profile, ...task.roots] });
+    const prior = await attempt.phase();
+    if (prior === "verified" || prior === "restored") {
+      await windows.setVersion(prior === "verified" ? task.expected.version : task.expected.installedVersion);
+      safeToClear = true;
+      transition(prior === "verified" ? "complete" : "restored");
+      return;
+    }
+    if (prior) {
+      transition("restoring");
+      await attempt.restore();
+      await windows.setVersion(task.expected.installedVersion);
+      await launch([]).then((child) => child.unref());
+      safeToClear = true;
+      transition("restored");
+      return;
+    }
+    operation = "verify-manifest";
+    const descriptor = verifyUpdateManifest(Buffer.from(task.manifest, "base64"),
+      Buffer.from(task.signature, "base64"), trust, { ...task.expected, now: Date.now() });
+    if (descriptor.layout !== "staged-nsis-v1") throw new Error("Unsupported update package layout.");
+    const packages = join(directory, "package");
+    const installer = join(packages, descriptor.name);
+    operation = "verify-setup-signature";
+    await verifyInstallerFile(installer, descriptor);
+    await windows.verifyPublisher(process.execPath, installer);
+    const previousStage = await read(join(directory, "worker.json")).catch(() => null);
+    if (previousStage?.status !== "ready") {
+      operation = "extract-application";
+      await writeFile(join(packages, ".zenstream-update-staging"), "", { flag: "wx" });
+      await runExtractor(installer);
+    }
+    const payload = join(packages, "app-payload");
+    operation = "verify-extracted-application";
+    const build = await read(join(payload, "resources", "renderer-build.json"));
+    if (build.desktopVersion !== descriptor.version || build.webVersion !== descriptor.webVersion ||
+        build.webSha !== descriptor.webCommit) throw new Error("Extracted version does not match the signed package.");
+    await windows.verifyPublisher(process.execPath, join(payload, task.executable));
+    if (previousStage?.status !== "ready") {
+      operation = "stage-application-binaries";
+      await cp(payload, attempt.candidate, { recursive: true, errorOnExist: true, force: false });
+    }
+    transition("waiting");
+    await writeRecord(join(directory, "worker.json"), { status: "ready" });
+    operation = "wait-for-desktop-exit";
+    await until(async () => {
+      const command = await read(join(directory, "continue.json")).catch(() => null);
+      if (command?.install === false) throw new Error("Application cancelled the update handoff.");
+      return command?.install === true && (await ownership.owner(active)) === id && !ownership.alive(task.pid);
+    }, 45000, "Desktop did not close for the update.");
+    transition("installing");
+    operation = "replace-binaries";
+    await attempt.replace();
+    transition("restarting");
+    operation = "start-replacement";
+    restarted = await launch([`--zenstream-update-start=${id}`]);
+    await until(async () => {
+      if (restarted.exitCode !== null || restarted.signalCode !== null) throw new Error("The updated app exited during startup.");
+      const receipt = await read(join(directory, "started.json")).catch(() => null);
+      return receipt?.pid === restarted.pid && receipt?.version === descriptor.version;
+    }, 45000, "The updated app did not acknowledge startup.");
+    transition("verifying");
+    operation = "confirm-registration";
+    await windows.setVersion(descriptor.version);
+    await attempt.confirm();
+    restarted.unref();
+    safeToClear = true;
+    transition("complete");
+  } catch (error) {
+    await writeRecord(join(directory, "worker.json"), {
+      status: "failed", operation, code: error.code,
+      message: String(error.message).slice(0, 700),
+    }).catch(() => {});
+    const phase = await attempt?.phase().catch(() => "unknown");
+    if (phase && phase !== "verified") {
+      transition("restoring");
+      try {
+        if (restarted && restarted.exitCode === null && restarted.signalCode === null) {
+          await windows.stopStartedApplication(restarted);
+          await until(() => restarted.exitCode !== null || restarted.signalCode !== null,
+            12000, "Updated app could not be stopped for recovery.");
+        }
+        await attempt.restore();
+        await windows.setVersion(task.expected.installedVersion);
+        await launch([]).then((child) => child.unref());
+        safeToClear = true;
+        transition("restored");
+      } catch { transition("failed"); }
+    } else {
+      safeToClear = !phase || phase === "verified";
+      transition("failed");
+    }
+    console.error("Desktop update:", error.message);
+  } finally {
+    const handedOff = (await read(join(directory, "continue.json")).catch(() => null))?.install === true;
+    if (handedOff && safeToClear && (await ownership.owner(active)) === id) {
+      await windows.disarmRecovery().catch(() => {});
+      await ownership.release(active, id);
+    }
+  }
+}
+
+module.exports = { prepareHandoff, acknowledgeStartup, resumeOnLaunch, worker };
