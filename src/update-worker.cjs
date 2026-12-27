@@ -243,7 +243,6 @@ async function worker(app, id) {
     await windows.verifyPublisher(process.execPath, join(payload, task.executable));
     if (previousStage?.status !== "ready") {
       operation = "stage-application-binaries";
-      await mkdir(attempt.candidate);
       await cp(payload, attempt.candidate, { recursive: true, errorOnExist: true, force: false });
     }
     transition("waiting");
