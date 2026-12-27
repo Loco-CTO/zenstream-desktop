@@ -4,7 +4,7 @@
   "version": "1.13.0-rc.4",
   "private": true,
   "license": "AGPL-3.0-or-later",
-  "main": "src/main.cjs",
+  "main": "src/bootstrap.cjs",
   "scripts": {
     "smoke": "node scripts/smoke.cjs",
     "start": "electron .",

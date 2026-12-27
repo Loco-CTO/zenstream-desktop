@@ -61,6 +61,7 @@ async function signInstaller(
       expiresAt: new Date(Date.now() + 90 * 86400000).toISOString(),
       installer: {
         name,
+        layout: "staged-nsis-v1",
         bytes: size,
         sha512: digest.toString("hex"),
         url: `https://github.com/Loco-CTO/zenstream-desktop/releases/download/v${version}/${name}`,

@@ -1,12 +1,17 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 const argument = (prefix) => process.argv.find((value) => value.startsWith(prefix))?.slice(prefix.length);
-const request = (name) => ipcRenderer.invoke(argument("--update-channel="), name);
+const channel = argument("--update-channel=");
+const request = (name) => ipcRenderer.invoke(channel, name);
 
 contextBridge.exposeInMainWorld("updateUI", {
   locale: argument("--update-locale="),
   snapshot: () => request("snapshot"),
   download: () => request("download"),
   cancel: () => request("cancel"),
+  apply: () => request("apply"),
   close: () => request("close"),
+  subscribe: (listener) => {
+    ipcRenderer.on(`${channel}:state`, (_event, state) => listener(state));
+  },
 });

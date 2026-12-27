@@ -43,6 +43,14 @@ class DownloadStore {
       .map(({ data }) => JSON.parse(data));
   }
 
+  downloadRoots() {
+    const paths = new Set([this.get("download-storage", null)?.folder]);
+    for (const { data } of this.db.prepare("SELECT data FROM downloads").iterate()) {
+      paths.add(JSON.parse(data).root);
+    }
+    return [...paths].filter(Boolean);
+  }
+
   find(profile, id) {
     const row = this.db
       .prepare("SELECT data FROM downloads WHERE profile=? AND id=?")

@@ -106,4 +106,4 @@ async function replacement({ installation, transaction, id, protectedPaths }) {
   return { candidate, backup, phase: read, replace, restore, confirm };
 }
 
-module.exports = { replacement };
+module.exports = { replacement, writeRecord };

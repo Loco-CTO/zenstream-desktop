@@ -35,7 +35,7 @@ function createUpdateWindow({ parent, icon, locale = "en", actions }) {
       throw new Error("Invalid update window caller.");
     }
     if (action === "close") return window.close();
-    if (!["snapshot", "download", "cancel"].includes(action) || !actions[action]) {
+    if (!["snapshot", "download", "cancel", "apply"].includes(action) || !actions[action]) {
       throw new Error("Invalid update window action.");
     }
     return actions[action]();
@@ -48,7 +48,10 @@ function createUpdateWindow({ parent, icon, locale = "en", actions }) {
     if (!window.isDestroyed()) window.destroy();
     throw error;
   });
-  return { window, ready };
+  const notify = (state) => {
+    if (!window.isDestroyed()) window.webContents.send(`${channel}:state`, state);
+  };
+  return { window, ready, notify };
 }
 
 module.exports = { createUpdateWindow };

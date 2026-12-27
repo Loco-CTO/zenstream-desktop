@@ -41,6 +41,7 @@ const { installPictureInPicture } = require("./picture-in-picture.cjs");
 const { createAppScaling } = require("./app-scaling.cjs");
 const { projectUpdates } = require("./project-updates.cjs");
 const { createUpdateWindow } = require("./update-window.cjs");
+const { prepareHandoff, acknowledgeStartup, resumeOnLaunch } = require("./update-worker.cjs");
 const projectUpdateTrust = require("./update-trust.cjs");
 const {
   serverProfiles,
@@ -551,24 +552,15 @@ async function launch() {
     arch: process.arch,
     install:
       process.platform === "win32" && app.isPackaged
-        ? async (installer) => {
+        ? async (installer, envelope) => {
             if (service?.moving || switching || folderPending)
               throw new Error("Wait for storage or server changes to finish.");
-            await new Promise((resolve, reject) => {
-              const child = spawn(
-                installer,
-                ["--updated", "--force-run", "/S"],
-                {
-                  detached: true,
-                  stdio: "ignore",
-                  windowsHide: true,
-                },
-              );
-              child.once("error", reject);
-              child.once("spawn", () => {
-                child.unref();
-                resolve();
-              });
+            const roots = store.downloadRoots();
+            await prepareHandoff({
+              profile: profileDirectory, executable: process.execPath, installer, ...envelope,
+              roots, locale: app.getLocale(),
+              canQuit: () => !service?.moving && !switching && !folderPending &&
+                JSON.stringify(store.downloadRoots()) === JSON.stringify(roots),
             });
             app.quit();
           }
@@ -576,6 +568,12 @@ async function launch() {
   });
   installBridge();
   await openWindow(initial);
+  const updateBoot = process.argv.find((arg) => arg.startsWith("--zenstream-update-start="));
+  if (updateBoot) {
+    const build = await window.webContents.executeJavaScript("window.zenstreamDesktop?.build", true);
+    if (build?.desktopVersion !== app.getVersion()) throw new Error("The updated Desktop renderer could not be verified.");
+    await acknowledgeStartup(app, updateBoot.split("=")[1]);
+  }
   const { channel, startup, canInstall, status } = desktopUpdates.snapshot();
   if (canInstall) {
     if (startup && status !== "install-failed") void desktopUpdates.check();
@@ -762,7 +760,10 @@ else {
   });
   app
     .whenReady()
-    .then(launch)
+    .then(async () => {
+      if (process.platform === "win32" && app.isPackaged && await resumeOnLaunch(app)) return;
+      await launch();
+    })
     .catch((error) => {
       diagnostics?.record("main.start-failed", { code: errorCode(error) });
       dialog.showErrorBox("Could not start ZenStream", error.message);

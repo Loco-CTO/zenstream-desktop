@@ -143,7 +143,8 @@ function verifyUpdateManifest(bytes, signature, trust, expected) {
   )
     throw new Error("Invalid update installer descriptor.");
 
-  return Object.freeze({ ...manifest.installer, version: manifest.version });
+  return Object.freeze({ ...manifest.installer, version: manifest.version,
+    webCommit: manifest.webCommit, webVersion: manifest.webVersion });
 }
 
 async function verifyInstallerFile(path, descriptor) {
