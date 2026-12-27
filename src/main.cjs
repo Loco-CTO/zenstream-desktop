@@ -40,6 +40,7 @@ const { createTaskbarPlayback } = require("./taskbar-playback.cjs");
 const { installPictureInPicture } = require("./picture-in-picture.cjs");
 const { createAppScaling } = require("./app-scaling.cjs");
 const { projectUpdates } = require("./project-updates.cjs");
+const { createUpdateWindow } = require("./update-window.cjs");
 const projectUpdateTrust = require("./update-trust.cjs");
 const {
   serverProfiles,
@@ -73,6 +74,7 @@ let service;
 let upstream;
 let store;
 let desktopUpdates;
+let updateWindow;
 let diagnostics;
 let quitting = false;
 let diagnosticsDrained = false;
@@ -159,6 +161,23 @@ async function startWeb(directory, orchestrator) {
   throw new Error("The bundled ZenStream Web server could not start.");
 }
 
+async function openUpdateDownload() {
+  const snapshot = desktopUpdates.snapshot();
+  if (!snapshot.canInstall || !["available", "downloading", "download-failed"].includes(snapshot.status)) {
+    return snapshot;
+  }
+  if (updateWindow && !updateWindow.isDestroyed()) {
+    updateWindow.show();
+    updateWindow.focus();
+    return snapshot;
+  }
+  const view = createUpdateWindow({ parent: window, icon: windowIcon, locale: app.getLocale(), actions: desktopUpdates });
+  updateWindow = view.window;
+  updateWindow.once("closed", () => { if (updateWindow === view.window) updateWindow = undefined; });
+  await view.ready;
+  return desktopUpdates.snapshot();
+}
+
 function installBridge() {
   for (const method of [
     "snapshot",
@@ -171,9 +190,10 @@ function installBridge() {
     ipcMain.handle("desktop-updates:" + method, async (event, value) => {
       verify(event);
       try {
-        const result = await (method === "configure"
-          ? desktopUpdates.configure(value)
-          : desktopUpdates[method]());
+        let result;
+        if (method === "configure") result = await desktopUpdates.configure(value);
+        else if (method === "download" && app.isPackaged) result = await openUpdateDownload();
+        else result = await desktopUpdates[method]();
         if (["check", "download", "cancel", "apply"].includes(method))
           diagnostics?.record("updates.action", { operation: method });
         return result;

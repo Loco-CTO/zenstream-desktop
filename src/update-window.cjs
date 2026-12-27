@@ -1,0 +1,54 @@
+const { BrowserWindow, ipcMain } = require("electron");
+const { randomUUID } = require("node:crypto");
+const { join } = require("node:path");
+const { pathToFileURL } = require("node:url");
+
+function createUpdateWindow({ parent, icon, locale = "en", actions }) {
+  const page = join(process.resourcesPath, "update-ui", "index.html");
+  const shortcut = pathToFileURL(page).href;
+  const channel = `desktop-update-window:${randomUUID()}`;
+  const window = new BrowserWindow({
+    parent,
+    show: false,
+    width: 560,
+    height: 420,
+    minWidth: 400,
+    minHeight: 365,
+    backgroundColor: "#080808",
+    autoHideMenuBar: true,
+    title: "ZenStream",
+    icon,
+    webPreferences: {
+      preload: join(__dirname, "update-ui", "preload.cjs"),
+      additionalArguments: [
+        `--update-locale=${locale.startsWith("ja") ? "ja" : "en"}`,
+        `--update-channel=${channel}`,
+      ],
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  ipcMain.handle(channel, (event, action) => {
+    if (event.sender !== window.webContents || event.senderFrame?.url !== shortcut ||
+        event.sender.mainFrame !== event.senderFrame) {
+      throw new Error("Invalid update window caller.");
+    }
+    if (action === "close") return window.close();
+    if (!["snapshot", "download", "cancel"].includes(action) || !actions[action]) {
+      throw new Error("Invalid update window action.");
+    }
+    return actions[action]();
+  });
+  window.webContents.on("will-navigate", (event) => event.preventDefault());
+  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  window.once("closed", () => ipcMain.removeHandler(channel));
+  window.once("ready-to-show", () => window.show());
+  const ready = window.loadFile(page).catch((error) => {
+    if (!window.isDestroyed()) window.destroy();
+    throw error;
+  });
+  return { window, ready };
+}
+
+module.exports = { createUpdateWindow };
