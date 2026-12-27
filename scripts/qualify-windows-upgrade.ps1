@@ -47,6 +47,9 @@ try {
         -Password (ConvertTo-SecureString $env:WIN_CSC_KEY_PASSWORD -AsPlainText -Force) | Out-Null
     $env:ZENSTREAM_WINDOWS_PUBLISHER = $publisher
     $env:ZENSTREAM_WEB_DIR = $web
+    # The short-lived runner certificate is checked during this job. Never send a
+    # disposable qualification signature to the production timestamp service.
+    $env:ELECTRON_BUILDER_OFFLINE = 'true'
     $config = Join-Path $lab.FullName 'qualification-builder.cjs'
     @'
 const path = require("node:path");
@@ -64,6 +67,7 @@ module.exports = {
     $webVersion = (Get-Content (Join-Path $web 'package.json') -Raw | ConvertFrom-Json).version
     $packages = @{}
     foreach ($version in '1.13.0-rc.3', '1.13.0-rc.4') {
+        Write-Host "Building and signing disposable Desktop $version"
         $env:ZENSTREAM_BUILD_INFO = @{
             webSha = $webSha; desktopSha = $desktopSha; webVersion = $webVersion
             desktopVersion = $version; channel = 'preview'
@@ -87,6 +91,7 @@ module.exports = {
     finally { Remove-Item Env:DESKTOP_UPDATE_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue }
 
     $destination = Join-Path $lab.FullName 'installed'
+    Write-Host 'Testing the registered custom installation'
     node scripts/qualify-windows-upgrade.cjs install $packages['1.13.0-rc.3'] $destination $evidence.FullName
     $installation = (Get-ItemProperty -LiteralPath $registration).InstallLocation
     if ($installation -ne $destination) { throw 'Custom Setup did not use the selected destination.' }
@@ -95,6 +100,7 @@ module.exports = {
     if ($signed.Status -ne 'Valid' -or $signed.SignerCertificate.Thumbprint -ne $certificate.Thumbprint) {
         throw 'The registered baseline application does not have the valid disposable signature.'
     }
+    Write-Host 'Testing the signed in-place upgrade and restarted application'
     node scripts/qualify-windows-upgrade.cjs run $app $profile $env:ZENSTREAM_QUALIFICATION_DIST $evidence.FullName
     $registered = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\6a5abe27-f987-57b2-955e-e222daa1475a'
     if ($registered.DisplayVersion -ne '1.13.0-rc.4' -or (Get-ItemProperty $registration).InstallLocation -ne $installation) {
@@ -120,5 +126,6 @@ module.exports = {
     }
     if ($env:WIN_CSC_LINK) { Remove-Item -LiteralPath $env:WIN_CSC_LINK -ErrorAction SilentlyContinue }
     if ($manifestKey) { Remove-Item -LiteralPath $manifestKey -ErrorAction SilentlyContinue }
+    Remove-Item Env:ELECTRON_BUILDER_OFFLINE -ErrorAction SilentlyContinue
     Remove-Item Env:WIN_CSC_KEY_PASSWORD -ErrorAction SilentlyContinue
 }
