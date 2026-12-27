@@ -12,7 +12,11 @@ const media = (id) => new Request("zenstream-local://downloads/" + id + "/media"
 
 async function setup(t) {
   const directory = await mkdtemp(join(tmpdir(), "zs-account-transfer-"));
-  const remote = { accountId: "destination", serverId: "server" };
+  const committed = { version: 1, operationId: id(100), serverInstanceId: "server",
+    destinationAccountId: "destination", state: "committed",
+    committedAt: "2026-12-27T17:00:00Z", transferred: { favorites: 2 } };
+  const remote = { accountId: "destination", serverId: "server", receiptStatus: 200,
+    receipt: committed, receiptRequests: 0 };
   const server = createServer((request, response) => {
     response.setHeader("Content-Type", "application/json");
     if (request.headers.cookie !== "zenstream-session=fixture") {
@@ -21,6 +25,9 @@ async function setup(t) {
       response.end(JSON.stringify({ user: { id: remote.accountId } }));
     } else if (request.url === "/srv/api/offline/capabilities") {
       response.end(JSON.stringify({ enabled: true, serverInstanceId: remote.serverId }));
+    } else if (request.url === "/srv/api/account/consolidation-preparations/" + id(100) + "/receipt") {
+      remote.receiptRequests++;
+      response.writeHead(remote.receiptStatus).end(JSON.stringify(remote.receipt));
     } else {
       response.writeHead(404).end("{}");
     }
@@ -73,7 +80,7 @@ async function setup(t) {
 
 test("download handover rolls back before its receipt and replays after reopening SQLite", async (t) => {
   const fixture = await setup(t);
-  const { save, source, destination, receipt, signIn } = fixture;
+  const { save, source, destination, receipt, signIn, remote } = fixture;
   const path = await save(source, id(1), "first", "fixture bytes");
   await save(source, id(2), "second", "more bytes");
   receipt.downloads = [
@@ -103,8 +110,12 @@ test("download handover rolls back before its receipt and replays after reopenin
   assert.equal(await (await client.local(media(id(1)))).text(), "fixture bytes");
 
   client = fixture.reopen();
+  remote.receiptStatus = 503;
   assert.equal(await (await client.local(media(id(1)))).text(), "fixture bytes");
   signIn("destination", destination);
+  await assert.rejects(client.recoverAccountTransfer(receipt), /returned 503/);
+  assert.equal(await (await client.local(media(id(1)))).text(), "fixture bytes");
+  remote.receiptStatus = 200;
   receipt.downloads.reverse();
   assert.deepEqual(await client.recoverAccountTransfer(receipt), { ...result, replayed: true });
   await assert.rejects(client.recoverAccountTransfer({ ...receipt, downloads: [] }), /receipt does not match/);
@@ -154,7 +165,7 @@ test("account transfer requires matching session, server, origin and an exact dr
   const state = { deviceId: "source-sync", sequence: 1, pending: [{ id: id(3), sequence: 1 }] };
   client.store.set("sync:" + source, state);
   await assert.rejects(client.recoverAccountTransfer({ ...receipt, upstream: client.upstream.origin + "/" }),
-    /Invalid account transfer receipt/);
+    /Invalid account transfer plan/);
   remote.serverId = "wrong-server";
   await assert.rejects(client.recoverAccountTransfer(receipt), /could not be verified/);
   remote.serverId = "server";
@@ -173,4 +184,44 @@ test("account transfer requires matching session, server, origin and an exact dr
   await client.recoverAccountTransfer(receipt);
   assert.deepEqual(client.store.get("sync:" + source), drained);
   assert.deepEqual(client.store.get("sync:" + destination), destinationQueue);
+});
+
+test("only the matching authenticated committed server receipt permits an ownership write", async (t) => {
+  const { client, save, source, destination, receipt, remote } = await setup(t);
+  await save(source, id(1), "film", "bytes");
+  receipt.downloads = [{ itemId: "film", sourceId: id(1), destinationId: null, choice: "move" }];
+  const committed = remote.receipt;
+  const unchanged = () => {
+    assert.equal(client.store.get("account-transfer:" + receipt.id, null), null);
+    assert.equal(client.store.list(source).length, 1);
+    assert.equal(client.store.list(destination).length, 0);
+  };
+  for (const [label, status] of [["missing", 404], ["unauthorized", 401]]) {
+    await t.test(label, async () => {
+      remote.receiptStatus = status;
+      await assert.rejects(client.recoverAccountTransfer(receipt), new RegExp("returned " + status));
+      unchanged();
+    });
+  }
+  remote.receiptStatus = 200;
+  for (const [label, patch] of [
+    ["wrong operation", { operationId: id(101) }],
+    ["wrong destination", { destinationAccountId: "third-account" }],
+    ["wrong server", { serverInstanceId: "another-server" }],
+    ["not committed", { state: "pending" }],
+    ["unsupported version", { version: 2 }],
+    ["malformed timestamp", { committedAt: "yesterday" }],
+    ["malformed summary", { transferred: { favorites: -1 } }],
+  ]) {
+    await t.test(label, async () => {
+      remote.receipt = { ...committed, ...patch };
+      await assert.rejects(client.recoverAccountTransfer(receipt), /committed account transfer could not be verified/);
+      unchanged();
+    });
+  }
+  remote.receipt = committed;
+  assert.equal((await client.recoverAccountTransfer(receipt)).replayed, false);
+  assert.equal(remote.receiptRequests, 10);
+  assert.equal(client.store.list(source).length, 0);
+  assert.equal(await (await client.local(media(id(1)))).text(), "bytes");
 });

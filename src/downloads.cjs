@@ -467,11 +467,11 @@ class DesktopDownloads {
     if (!this.offline) void this.probe();
   }
 
-  // Called only by the native account-transfer coordinator with a verified
-  // server receipt. Neither normal sign-in nor renderer input grants this right.
-  async recoverAccountTransfer(receipt) {
+  // The native coordinator supplies the approved device-local plan. The
+  // server receipt confirms commitment but carries no device-local decisions.
+  async recoverAccountTransfer(plan) {
     const { id, upstream, serverId, sourceAccountId, destinationAccountId,
-      sourceCursor, downloads } = receipt;
+      sourceCursor, downloads } = plan;
     if (!idPattern.test(id ?? "") || upstream !== this.upstream.href ||
         typeof serverId !== "string" || !serverId ||
         typeof sourceAccountId !== "string" || !sourceAccountId ||
@@ -480,7 +480,7 @@ class DesktopDownloads {
         (sourceCursor !== null && (typeof sourceCursor?.deviceId !== "string" ||
           !sourceCursor.deviceId || !Number.isSafeInteger(sourceCursor.sequence) ||
           sourceCursor.sequence < 0)))
-      throw new Error("Invalid account transfer receipt.");
+      throw new Error("Invalid account transfer plan.");
 
     const seen = new Set();
     const approved = downloads.map(({ itemId, sourceId, destinationId, choice }) => {
@@ -514,10 +514,21 @@ class DesktopDownloads {
     const signal = AbortSignal.timeout(5000);
     const capabilities = await this.json("/api/offline/capabilities", signal);
     const { user } = await this.json("/api/auth/me", signal);
-    signal.throwIfAborted();
-    verifyDestination();
     if (!capabilities.enabled || capabilities.serverInstanceId !== serverId || user?.id !== destinationAccountId)
       throw new Error("The destination account or server could not be verified.");
+
+    const receipt = await this.json(
+      "/api/account/consolidation-preparations/" + encodeURIComponent(id) + "/receipt",
+      signal,
+    );
+    signal.throwIfAborted();
+    verifyDestination();
+    if (receipt?.version !== 1 || receipt.operationId !== id || receipt.serverInstanceId !== serverId ||
+        receipt.destinationAccountId !== destinationAccountId || receipt.state !== "committed" ||
+        typeof receipt.committedAt !== "string" || !Number.isFinite(Date.parse(receipt.committedAt)) ||
+        !receipt.transferred || typeof receipt.transferred !== "object" || Array.isArray(receipt.transferred) ||
+        Object.values(receipt.transferred).some((count) => !Number.isSafeInteger(count) || count < 0))
+      throw new Error("The committed account transfer could not be verified.");
 
     const source = scopeFor(sourceAccountId);
     if ([this.running, this.preparing].some((job) => job?.scope === source || job?.scope === profile.scope))
