@@ -31,20 +31,27 @@ try {
         node scripts/generate-service-worker.mjs
         node node_modules/next/dist/bin/next build
     } finally { Pop-Location }
+    Write-Host 'Finished building the pinned Web renderer'
 
     $manifestKey = Join-Path $lab.FullName 'manifest-key.pem'
     node scripts/qualify-windows-upgrade.cjs key $manifestKey $trust
+    Write-Host 'Created the disposable update manifest signer'
     $publisher = 'ZenStream Disposable Windows Qualification'
     $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=$publisher" `
-        -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddDays(2)
+        -KeyProtection None -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddDays(2)
+    Write-Host 'Created the disposable Authenticode certificate'
     $certificateFile = Join-Path $lab.FullName 'qualification.cer'
     Export-Certificate -Cert $certificate -FilePath $certificateFile | Out-Null
-    Import-Certificate -FilePath $certificateFile -CertStoreLocation 'Cert:\CurrentUser\Root' | Out-Null
-    Import-Certificate -FilePath $certificateFile -CertStoreLocation 'Cert:\CurrentUser\TrustedPublisher' | Out-Null
+    # A CurrentUser root import can prompt for confirmation on the runner's desktop.
+    # Use the disposable runner machine stores to keep this test noninteractive.
+    Import-Certificate -FilePath $certificateFile -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
+    Import-Certificate -FilePath $certificateFile -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null
+    Write-Host 'Configured certificate trust on the disposable runner'
     $env:WIN_CSC_KEY_PASSWORD = [guid]::NewGuid().ToString('N')
     $env:WIN_CSC_LINK = Join-Path $lab.FullName 'qualification.pfx'
     Export-PfxCertificate -Cert $certificate -FilePath $env:WIN_CSC_LINK `
         -Password (ConvertTo-SecureString $env:WIN_CSC_KEY_PASSWORD -AsPlainText -Force) | Out-Null
+    Write-Host 'Exported the test-only package signer'
     $env:ZENSTREAM_WINDOWS_PUBLISHER = $publisher
     $env:ZENSTREAM_WEB_DIR = $web
     # The short-lived runner certificate is checked during this job. Never send a
@@ -120,8 +127,8 @@ module.exports = {
 } finally {
     [IO.File]::WriteAllBytes($trust, $previousTrust)
     if ($certificate) {
-        foreach ($store in 'My', 'Root', 'TrustedPublisher') {
-            Remove-Item -LiteralPath "Cert:\CurrentUser\$store\$($certificate.Thumbprint)" -ErrorAction SilentlyContinue
+        foreach ($store in 'CurrentUser\My', 'LocalMachine\Root', 'LocalMachine\TrustedPublisher') {
+            Remove-Item -LiteralPath "Cert:\$store\$($certificate.Thumbprint)" -ErrorAction SilentlyContinue
         }
     }
     if ($env:WIN_CSC_LINK) { Remove-Item -LiteralPath $env:WIN_CSC_LINK -ErrorAction SilentlyContinue }
