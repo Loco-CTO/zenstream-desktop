@@ -1,7 +1,7 @@
 {
   "name": "zenstream-desktop",
   "homepage": "https://zenstream.dev/download/desktop/",
-  "version": "1.13.0",
+  "version": "1.13.0-rc.4",
   "private": true,
   "license": "AGPL-3.0-or-later",
   "main": "src/main.cjs",
