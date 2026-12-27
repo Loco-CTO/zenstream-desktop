@@ -463,6 +463,11 @@ function installBridge() {
     verify(event);
     return upstream?.href ?? null;
   });
+  ipcMain.handle("device:resolve-id", (event, rendererId) => {
+    verify(event);
+    if (!upstream) throw Error("Select a ZenStream server first.");
+    return store.resolveDeviceId(upstream.href, rendererId);
+  });
   ipcMain.handle("server:profiles", (event) => {
     if (verify(event).pathname !== "/connect")
       throw Error("Open server setup first.");
@@ -661,6 +666,7 @@ async function openWindow(address, stageSelection) {
           JSON.stringify({
             ...require("../package.json").rendererBuild,
             desktopVersion: app.getVersion(),
+            platform: process.platform,
           }),
       ],
     },

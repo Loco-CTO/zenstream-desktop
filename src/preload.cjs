@@ -27,6 +27,8 @@ const build = process.argv.findLast((arg) =>
 );
 contextBridge.exposeInMainWorld("zenstreamDesktop", {
   build: build && JSON.parse(build.slice("--zenstream-build=".length)),
+  resolveDeviceId: (rendererId) =>
+    ipcRenderer.invoke("device:resolve-id", rendererId),
   diagnostics: {
     state: (verbose) => ipcRenderer.invoke("diagnostics:state", verbose),
     open: () => ipcRenderer.invoke("diagnostics:open"),
