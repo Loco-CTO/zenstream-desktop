@@ -7,6 +7,7 @@ const { Readable, Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const { setTimeout: delay } = require("node:timers/promises");
 const { DownloadStore } = require("./store.cjs");
+const { DesktopAccountTransfer } = require("./account-transfer.cjs");
 const { errorCode } = require("./diagnostics.cjs");
 
 const qualities = ["original", "video-720p", "video-1080p"];
@@ -232,6 +233,7 @@ class DesktopDownloads {
     this.seriesController = new AbortController();
     this.localStreams = new Set();
     this.nextSeriesCheck = 0;
+    this.accountTransfer = new DesktopAccountTransfer(this);
   }
 
   updateStorage({
@@ -263,6 +265,8 @@ class DesktopDownloads {
 
   async moveDownloads(folder) {
     if (this.handoverPending) throw new Error("Account handover is pending.");
+    if (this.accountTransfer.hasStage())
+      throw new Error("Downloads are staged for an account transfer.");
     if (this.moving || this.stopped || !isAbsolute(folder))
       throw Error("Cannot move downloads");
     this.moving = true;
@@ -816,6 +820,7 @@ class DesktopDownloads {
       this.authenticated = true;
       this.authenticationPending = undefined;
       this.store.set(this.profileKey, this.profile);
+      void this.accountTransfer.recover().catch(() => {});
       void this.refreshLists(reconnecting);
       void this.sync();
       void this.refreshSeries();
@@ -877,6 +882,8 @@ class DesktopDownloads {
   }
 
   queueEntries(scope, items) {
+    if (this.accountTransfer.stagedScope(scope))
+      throw new Error("Downloads are staged for an account transfer.");
     const known = new Set(this.store.list(scope).map((entry) => entry.itemId));
     const entries = [];
     for (const item of items) {
@@ -995,6 +1002,7 @@ class DesktopDownloads {
 
   saveSeriesEpisodes(scope, follow, episodes, isNew, signal) {
     signal.throwIfAborted();
+    if (this.accountTransfer.stagedScope(scope)) return;
     if (
       this.stopped ||
       this.offline ||
@@ -1059,6 +1067,8 @@ class DesktopDownloads {
     const scope = this.profile?.scope;
     if (this.stopped || this.handoverPending || !scope)
       throw new Error("Sign in to manage series downloads.");
+    if (this.accountTransfer.stagedScope(scope))
+      throw new Error("Downloads are staged for an account transfer.");
 
     const follows = this.seriesFollows(scope);
     if (!enabled) {
@@ -1107,6 +1117,7 @@ class DesktopDownloads {
     )
       return;
     const scope = this.profile.scope;
+    if (this.accountTransfer.stagedScope(scope)) return;
     const follows = this.seriesFollows(scope);
     if (!follows.length) return;
 
@@ -1132,6 +1143,8 @@ class DesktopDownloads {
     if (this.handoverPending) throw new Error("Account handover is pending.");
     if (this.moving && action === "remove") throw Error("Moving downloads");
     const scope = this.profile?.scope;
+    if (this.accountTransfer.stagedScope(scope))
+      throw new Error("Downloads are staged for an account transfer.");
     const entry = scope && this.store.find(scope, id);
     if (!entry) return;
     if (action === "pause" && active.includes(entry.status)) {
@@ -1344,6 +1357,7 @@ class DesktopDownloads {
       return;
 
     const scope = this.profile.scope;
+    if (this.accountTransfer.stagedScope(scope)) return;
     const entry = this.store
       .list(scope)
       .reverse()
@@ -1802,6 +1816,7 @@ class DesktopDownloads {
   checkpoint(id, position, duration, complete) {
     if (this.handoverPending) throw new Error("Account handover is pending.");
     const scope = this.profile?.scope;
+    if (this.accountTransfer.stagedScope(scope)) return;
     const entry = scope && this.store.find(scope, id);
     if (
       entry?.status !== "saved" ||
@@ -1879,6 +1894,7 @@ class DesktopDownloads {
     )
       return;
     const { scope, serverId } = this.profile;
+    if (this.accountTransfer.stagedScope(scope)) return;
     const key = "sync:" + scope;
     const state = this.store.get(key, null) ?? {
       deviceId: this.store.installationDeviceId(this.upstream.href),

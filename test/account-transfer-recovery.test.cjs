@@ -17,7 +17,7 @@ async function setup(t) {
     committedAt: "2026-12-27T17:00:00Z", transferred: { favorites: 2 } };
   const remote = { accountId: "destination", serverId: "server", receiptStatus: 200,
     receipt: committed, receiptRequests: 0 };
-  const server = createServer((request, response) => {
+  const server = createServer(async (request, response) => {
     response.setHeader("Content-Type", "application/json");
     if (request.headers.cookie !== "zenstream-session=fixture") {
       response.writeHead(401).end("{}");
@@ -28,6 +28,17 @@ async function setup(t) {
     } else if (request.url === "/srv/api/account/consolidation-preparations/" + id(100) + "/receipt") {
       remote.receiptRequests++;
       response.writeHead(remote.receiptStatus).end(JSON.stringify(remote.receipt));
+    } else if (request.url === "/srv/api/account/consolidation-preparations") {
+      response.end(JSON.stringify({ preparations: [{
+        operationId: id(100), serverInstanceId: "server", state: "preparing",
+        sourceAccountId: "source", destinationAccountId: "destination",
+      }] }));
+    } else if (request.url?.endsWith("/stage") || request.url?.endsWith("/recover-device")) {
+      const bytes = [];
+      for await (const part of request) bytes.push(part);
+      const body = JSON.parse(Buffer.concat(bytes).toString());
+      const answer = remote.native?.(request.url.split("/").at(-1), body, request.headers);
+      response.writeHead(answer?.status ?? 404).end(JSON.stringify(answer?.body ?? {}));
     } else {
       response.writeHead(404).end("{}");
     }
@@ -77,6 +88,62 @@ async function setup(t) {
   signIn("destination", destination);
   return { reopen, signIn, save, remote, source, destination, receipt, get client() { return client; } };
 }
+
+test("paired staging keeps an existing download frozen and recovers only the verified destination plan", async (t) => {
+  const fixture = await setup(t);
+  const { save, source, destination, signIn, remote, receipt } = fixture;
+  const path = await save(source, id(1), "film", "local bytes");
+  const staged = [];
+  let recovery = "pending";
+  let wrongDigest = false;
+  remote.native = (action, body, headers) => {
+    assert.equal(headers.origin, fixture.client.upstream.origin);
+    if (action === "stage") {
+      assert.equal(fixture.client.accountTransfer.hasStage(), true);
+      staged.push({ accountId: remote.accountId, ...body });
+      return { status: 200, body: { version: 1, state: "staged", stageId: body.stageId } };
+    }
+    const [first, second] = staged;
+    assert.equal(body.stageSecret, first.stageSecret);
+    return { status: 200, body: {
+      ...receipt, version: 1, operationId: receipt.id, serverInstanceId: "server",
+      state: recovery, deviceId: body.deviceId, stageId: body.stageId,
+      inventoryDigest: wrongDigest ? "unmatched" : first.inventoryDigest,
+      sourceCursor: { deviceId: first.syncDeviceId, sequence: first.sequence, acknowledgedOperationId: first.acknowledgedOperationId },
+      destinationCursor: { deviceId: second.syncDeviceId, sequence: second.sequence, acknowledgedOperationId: second.acknowledgedOperationId },
+    } };
+  };
+  await assert.rejects(fixture.client.accountTransfer.stage(receipt.id), /source account first/);
+  remote.accountId = "source";
+  signIn("source", source);
+  assert.deepEqual(await fixture.client.accountTransfer.stage(receipt.id), { state: "staged" });
+  fixture.client.checkpoint(id(1), 1, 2, false);
+  assert.equal(fixture.client.store.get("sync:" + source, null), null);
+  await assert.rejects(fixture.client.action(id(1), "remove"), /staged/);
+
+  remote.accountId = "destination";
+  let client = fixture.reopen();
+  signIn("destination", destination);
+  await client.accountTransfer.stage(receipt.id);
+  assert.equal(staged[0].stageId, staged[1].stageId);
+  assert.equal(staged[0].inventoryDigest, staged[1].inventoryDigest);
+  await client.accountTransfer.recover();
+  assert.equal(client.store.list(destination).length, 0);
+
+  recovery = "committed";
+  wrongDigest = true;
+  await client.accountTransfer.recover();
+  assert.equal(client.store.list(destination).length, 0);
+  assert.equal(client.accountTransfer.hasStage(), true);
+  wrongDigest = false;
+  await client.accountTransfer.recover();
+  assert.equal(client.accountTransfer.hasStage(), false);
+  assert.equal(client.store.list(source).length, 0);
+  assert.equal(await readFile(path, "utf8"), "local bytes");
+  client = fixture.reopen();
+  remote.receiptStatus = 503;
+  assert.equal(await (await client.local(media(id(1)))).text(), "local bytes");
+});
 
 test("download handover rolls back before its receipt and replays after reopening SQLite", async (t) => {
   const fixture = await setup(t);
