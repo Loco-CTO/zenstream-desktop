@@ -32,6 +32,19 @@
       SetErrorLevel $2
       Quit
     ZenStreamSilentInstall:
+      ; A managed silent install must not start while the standalone updater owns the tree.
+      ReadEnvStr $R8 "APPDATA"
+      ClearErrors
+      FileOpen $R9 "$R8\zenstream-desktop\updates\active" r
+      IfErrors ZenStreamEngineReady
+      FileRead $R9 $R8
+      FileClose $R9
+      StrLen $R8 $R8
+      ${If} $R8 == 32
+        SetErrorLevel 2
+        Quit
+      ${EndIf}
+    ZenStreamEngineReady:
   !macroend
 
   !macro customHeader

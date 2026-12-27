@@ -1,10 +1,11 @@
 const { spawn } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
-const { cp, mkdir, readFile, readdir, rm, writeFile } = require("node:fs/promises");
+const { cp, mkdir, readFile, readdir, writeFile } = require("node:fs/promises");
 const { basename, dirname, join, resolve } = require("node:path");
 const { setTimeout: wait } = require("node:timers/promises");
 const { createUpdateWindow } = require("./update-window.cjs");
 const { replacement, writeRecord } = require("./update-replacement.cjs");
+const ownership = require("./update-ownership.cjs");
 const windows = require("./update-windows.cjs");
 const trust = require("./update-trust.cjs");
 const { verifyUpdateManifest, verifyInstallerFile } = require("./update-verification.cjs");
@@ -22,11 +23,6 @@ async function until(check, timeout, message) {
     await wait(150);
   }
   throw new Error(message);
-}
-
-function alive(pid) {
-  try { process.kill(pid, 0); return true; }
-  catch (error) { if (error.code === "ESRCH") return false; throw error; }
 }
 
 async function start(executable, args, options) {
@@ -71,9 +67,9 @@ async function prepareHandoff({ profile, executable, installer, manifestBytes, s
   await windows.verifyPublisher(executable, installer);
   const area = updates(profile);
   await mkdir(area, { recursive: true });
-  const active = join(area, "active");
+  const active = ownership.ownershipFile(profile);
   const id = randomBytes(16).toString("hex");
-  await writeFile(active, id, { flag: "wx" });
+  await ownership.reserve(active, id);
   const directory = join(area, id);
   const worker = join(directory, name);
   let recoveryArmed = false;
@@ -105,7 +101,7 @@ async function prepareHandoff({ profile, executable, installer, manifestBytes, s
   } catch (error) {
     await writeRecord(join(directory, "continue.json"), { install: false }).catch(() => {});
     if (recoveryArmed) await windows.disarmRecovery().catch(() => {});
-    await rm(active, { force: true });
+    await ownership.release(active, id);
     throw error;
   }
 }
@@ -119,12 +115,18 @@ async function resumeOnLaunch(app) {
   const profile = process.env.ZENSTREAM_DESKTOP_USER_DATA
     ? resolve(process.env.ZENSTREAM_DESKTOP_USER_DATA)
     : join(app.getPath("appData"), "zenstream-desktop");
-  const active = join(updates(profile), "active");
-  const id = await readFile(active, "utf8").catch((error) => {
-    if (error.code === "ENOENT") return null;
-    throw error;
-  });
+  const active = ownership.ownershipFile(profile);
+  const id = await ownership.owner(active);
   if (!id) return false;
+  const setupPid = ownership.setupOwner(id);
+  if (setupPid) {
+    if (!ownership.alive(setupPid)) {
+      await ownership.release(active, id);
+      return false;
+    }
+    app.quit();
+    return true;
+  }
   const directory = workerLocation(profile, id);
   const phase = await read(join(directory, "replacement.json")).catch(() => null);
   const command = await read(join(directory, "continue.json")).catch(() => null);
@@ -132,7 +134,10 @@ async function resumeOnLaunch(app) {
   if (phase?.phase === "verifying" && process.argv.includes(`--zenstream-update-start=${id}`)) return false;
   const task = await read(join(directory, "handoff.json")).catch(() => null);
   if (!command?.install && !phase) {
-    if (!task || !alive(task.pid)) await rm(active, { force: true });
+    if (!task || !ownership.alive(task.pid)) {
+      await windows.disarmRecovery().catch(() => {});
+      await ownership.release(active, id);
+    }
     return false;
   }
   const helper = join(directory, name);
@@ -233,7 +238,7 @@ async function worker(app, id) {
     await until(async () => {
       const command = await read(join(directory, "continue.json")).catch(() => null);
       if (command?.install === false) throw new Error("Application cancelled the update handoff.");
-      return command?.install === true && !alive(task.pid);
+      return command?.install === true && (await ownership.owner(active)) === id && !ownership.alive(task.pid);
     }, 45000, "Desktop did not close for the update.");
     transition("installing");
     await attempt.replace();
@@ -273,9 +278,10 @@ async function worker(app, id) {
     }
     console.error("Desktop update:", error.message);
   } finally {
-    if (safeToClear && (await readFile(active, "utf8").catch(() => null)) === id) {
+    const handedOff = (await read(join(directory, "continue.json")).catch(() => null))?.install === true;
+    if (handedOff && safeToClear && (await ownership.owner(active)) === id) {
       await windows.disarmRecovery().catch(() => {});
-      await rm(active, { force: true });
+      await ownership.release(active, id);
     }
   }
 }

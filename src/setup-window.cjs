@@ -4,6 +4,7 @@ const { basename, dirname, join, relative, resolve, sep, isAbsolute } = require(
 const { DatabaseSync } = require("node:sqlite");
 const { createUpdateWindow } = require("./update-window.cjs");
 const { setupRegistrations, verifyPublisher } = require("./update-windows.cjs");
+const ownership = require("./update-ownership.cjs");
 const { signedSetup, rendererBuild } = require("../package.json");
 
 function overlap(a, b) {
@@ -81,7 +82,18 @@ async function setupWindow(app, engine) {
       const destination = existing?.directory ?? options.directory.trim();
       error = undefined;
       transition("setup-checking");
+      const lock = ownership.ownershipFile(profile);
+      const ownerId = `setup-${process.pid}`;
+      let reserved = false;
       try {
+        const previous = await ownership.owner(lock);
+        const previousPid = ownership.setupOwner(previous);
+        if (previousPid && !ownership.alive(previousPid)) await ownership.release(lock, previous);
+        await ownership.reserve(lock, ownerId).catch((cause) => {
+          if (cause.code === "EEXIST") cause.reason = "busy";
+          throw cause;
+        });
+        reserved = true;
         if (!/^[A-Za-z]:\\[^\\]/.test(destination) || /["<>|?*\r\n]/.test(destination) ||
             destination.includes(":", 2) || destination.length > 180) throw Object.assign(new Error("Invalid destination."), { reason: "destination" });
         directory = await canonical(resolve(destination));
@@ -114,11 +126,15 @@ async function setupWindow(app, engine) {
         if (build.desktopVersion !== app.getVersion() || build.desktopSha !== rendererBuild?.desktopSha ||
             build.webSha !== rendererBuild?.webSha) throw new Error("Setup installed an unexpected build.");
         if (signedSetup) await verifyPublisher(process.execPath, join(directory, "ZenStream.exe"));
+        await ownership.release(lock, ownerId);
+        reserved = false;
         return transition("setup-complete");
       } catch (cause) {
         console.error("Desktop Setup:", cause.message);
         error = cause.reason ?? "installation";
         return transition("setup-options");
+      } finally {
+        if (reserved) await ownership.release(lock, ownerId);
       }
     },
     async finishSetup(launch) {
