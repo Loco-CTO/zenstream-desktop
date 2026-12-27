@@ -40,6 +40,8 @@ const { createTaskbarPlayback } = require("./taskbar-playback.cjs");
 const { installPictureInPicture } = require("./picture-in-picture.cjs");
 const { createAppScaling } = require("./app-scaling.cjs");
 const { projectUpdates } = require("./project-updates.cjs");
+const { createUpdateWindow } = require("./update-window.cjs");
+const { prepareHandoff, acknowledgeStartup, resumeOnLaunch } = require("./update-worker.cjs");
 const projectUpdateTrust = require("./update-trust.cjs");
 const {
   serverProfiles,
@@ -73,6 +75,7 @@ let service;
 let upstream;
 let store;
 let desktopUpdates;
+let updateWindow;
 let diagnostics;
 let quitting = false;
 let diagnosticsDrained = false;
@@ -159,6 +162,23 @@ async function startWeb(directory, orchestrator) {
   throw new Error("The bundled ZenStream Web server could not start.");
 }
 
+async function openUpdateDownload() {
+  const snapshot = desktopUpdates.snapshot();
+  if (!snapshot.canInstall || !["available", "downloading", "download-failed"].includes(snapshot.status)) {
+    return snapshot;
+  }
+  if (updateWindow && !updateWindow.isDestroyed()) {
+    updateWindow.show();
+    updateWindow.focus();
+    return snapshot;
+  }
+  const view = createUpdateWindow({ parent: window, icon: windowIcon, locale: app.getLocale(), actions: desktopUpdates });
+  updateWindow = view.window;
+  updateWindow.once("closed", () => { if (updateWindow === view.window) updateWindow = undefined; });
+  await view.ready;
+  return desktopUpdates.snapshot();
+}
+
 function installBridge() {
   for (const method of [
     "snapshot",
@@ -171,9 +191,10 @@ function installBridge() {
     ipcMain.handle("desktop-updates:" + method, async (event, value) => {
       verify(event);
       try {
-        const result = await (method === "configure"
-          ? desktopUpdates.configure(value)
-          : desktopUpdates[method]());
+        let result;
+        if (method === "configure") result = await desktopUpdates.configure(value);
+        else if (method === "download" && app.isPackaged) result = await openUpdateDownload();
+        else result = await desktopUpdates[method]();
         if (["check", "download", "cancel", "apply"].includes(method))
           diagnostics?.record("updates.action", { operation: method });
         return result;
@@ -202,6 +223,12 @@ function installBridge() {
       }
     },
     snapshot: () => service?.snapshot() ?? disconnectedSnapshot,
+    stageAccountTransfer: async (operationId) => {
+      const currentService = service;
+      if (!currentService || switching || folderPending || !currentService.profile)
+        throw new Error("Sign in online to stage the account transfer.");
+      return currentService.accountTransfer.stage(operationId);
+    },
     enqueue: (item) => service?.enqueue(item),
     followSeries: (id, enabled) => service?.followSeries(id, enabled),
     action: (id, action) => service?.action(id, action),
@@ -281,7 +308,15 @@ function installBridge() {
           try {
             const stage = await stageAuthentication({
               session: stagedSession, origin: stagedGateway.origin, windowHeader,
-              windowKey: stagedGateway.key, credentials: { username, password },
+              windowKey: stagedGateway.key, credentials: {
+                username, password,
+                device: {
+                  deviceId: store.installationDeviceId(address.href),
+                  deviceType: "desktop",
+                  clientName: "ZenStream Desktop",
+                  clientVersion: app.getVersion(),
+                },
+              },
               signal: AbortSignal.timeout(30000),
             });
             const dispose = stage.dispose;
@@ -531,24 +566,15 @@ async function launch() {
     arch: process.arch,
     install:
       process.platform === "win32" && app.isPackaged
-        ? async (installer) => {
+        ? async (installer, envelope) => {
             if (service?.moving || switching || folderPending)
               throw new Error("Wait for storage or server changes to finish.");
-            await new Promise((resolve, reject) => {
-              const child = spawn(
-                installer,
-                ["--updated", "--force-run", "/S"],
-                {
-                  detached: true,
-                  stdio: "ignore",
-                  windowsHide: true,
-                },
-              );
-              child.once("error", reject);
-              child.once("spawn", () => {
-                child.unref();
-                resolve();
-              });
+            const roots = store.downloadRoots();
+            await prepareHandoff({
+              profile: profileDirectory, executable: process.execPath, installer, ...envelope,
+              roots, locale: app.getLocale(),
+              canQuit: () => !service?.moving && !switching && !folderPending &&
+                JSON.stringify(store.downloadRoots()) === JSON.stringify(roots),
             });
             app.quit();
           }
@@ -556,6 +582,12 @@ async function launch() {
   });
   installBridge();
   await openWindow(initial);
+  const updateBoot = process.argv.find((arg) => arg.startsWith("--zenstream-update-start="));
+  if (updateBoot) {
+    const build = await window.webContents.executeJavaScript("window.zenstreamDesktop?.build", true);
+    if (build?.desktopVersion !== app.getVersion()) throw new Error("The updated Desktop renderer could not be verified.");
+    await acknowledgeStartup(app, updateBoot.split("=")[1]);
+  }
   const { channel, startup, canInstall, status } = desktopUpdates.snapshot();
   if (canInstall) {
     if (startup && status !== "install-failed") void desktopUpdates.check();
@@ -742,7 +774,10 @@ else {
   });
   app
     .whenReady()
-    .then(launch)
+    .then(async () => {
+      if (process.platform === "win32" && app.isPackaged && await resumeOnLaunch(app)) return;
+      await launch();
+    })
     .catch((error) => {
       diagnostics?.record("main.start-failed", { code: errorCode(error) });
       dialog.showErrorBox("Could not start ZenStream", error.message);

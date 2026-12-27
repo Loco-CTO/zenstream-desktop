@@ -7,6 +7,7 @@ const { Readable, Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const { setTimeout: delay } = require("node:timers/promises");
 const { DownloadStore } = require("./store.cjs");
+const { DesktopAccountTransfer } = require("./account-transfer.cjs");
 const { errorCode } = require("./diagnostics.cjs");
 
 const qualities = ["original", "video-720p", "video-1080p"];
@@ -232,6 +233,7 @@ class DesktopDownloads {
     this.seriesController = new AbortController();
     this.localStreams = new Set();
     this.nextSeriesCheck = 0;
+    this.accountTransfer = new DesktopAccountTransfer(this);
   }
 
   updateStorage({
@@ -263,6 +265,8 @@ class DesktopDownloads {
 
   async moveDownloads(folder) {
     if (this.handoverPending) throw new Error("Account handover is pending.");
+    if (this.accountTransfer.hasStage())
+      throw new Error("Downloads are staged for an account transfer.");
     if (this.moving || this.stopped || !isAbsolute(folder))
       throw Error("Cannot move downloads");
     this.moving = true;
@@ -465,6 +469,81 @@ class DesktopDownloads {
     this.handoverPending = false;
     this.emit();
     if (!this.offline) void this.probe();
+  }
+
+  // The native coordinator supplies the approved device-local plan. The
+  // server receipt confirms commitment but carries no device-local decisions.
+  async recoverAccountTransfer(plan) {
+    const { id, upstream, serverId, sourceAccountId, destinationAccountId,
+      sourceCursor, downloads } = plan;
+    if (!idPattern.test(id ?? "") || upstream !== this.upstream.href ||
+        typeof serverId !== "string" || !serverId ||
+        typeof sourceAccountId !== "string" || !sourceAccountId ||
+        typeof destinationAccountId !== "string" || !destinationAccountId ||
+        sourceAccountId === destinationAccountId || !Array.isArray(downloads) ||
+        (sourceCursor !== null && (typeof sourceCursor?.deviceId !== "string" ||
+          !sourceCursor.deviceId || !Number.isSafeInteger(sourceCursor.sequence) ||
+          sourceCursor.sequence < 0)))
+      throw new Error("Invalid account transfer plan.");
+
+    const seen = new Set();
+    const approved = downloads.map(({ itemId, sourceId, destinationId, choice }) => {
+      if (typeof itemId !== "string" || !itemId || seen.has(itemId) ||
+          !idPattern.test(sourceId ?? "") ||
+          (destinationId === null
+            ? choice !== "move"
+            : !idPattern.test(destinationId ?? "") || sourceId === destinationId ||
+              !["keep-source", "keep-destination"].includes(choice)))
+        throw new Error("Invalid download transfer decision.");
+      seen.add(itemId);
+      return { itemId, sourceId, destinationId, choice };
+    }).sort((a, b) => a.itemId < b.itemId ? -1 : a.itemId > b.itemId ? 1 : 0);
+    const cursor = sourceCursor && { deviceId: sourceCursor.deviceId, sequence: sourceCursor.sequence };
+    const scopeFor = (accountId) => {
+      const scoped = JSON.stringify([serverId, accountId, upstream]);
+      const legacy = JSON.stringify([serverId, accountId]);
+      if (this.store.get("scope-owner:" + legacy, null) !== upstream) return scoped;
+      if (this.store.list(scoped).length || this.store.get("sync:" + scoped, null))
+        throw new Error("Multiple local download scopes require review.");
+      return legacy;
+    };
+    const profile = this.profile;
+    const verifyDestination = () => {
+      if (this.stopped || this.handoverPending || this.offline || !this.authenticated ||
+          this.moving || !profile || this.profile !== profile || profile.serverId !== serverId ||
+          profile.accountId !== destinationAccountId || profile.scope !== scopeFor(destinationAccountId))
+        throw new Error("Sign in to the destination account on the reviewed server.");
+    };
+    verifyDestination();
+    const signal = AbortSignal.timeout(5000);
+    const capabilities = await this.json("/api/offline/capabilities", signal);
+    const { user } = await this.json("/api/auth/me", signal);
+    if (!capabilities.enabled || capabilities.serverInstanceId !== serverId || user?.id !== destinationAccountId)
+      throw new Error("The destination account or server could not be verified.");
+
+    const receipt = await this.json(
+      "/api/account/consolidation-preparations/" + encodeURIComponent(id) + "/receipt",
+      signal,
+    );
+    signal.throwIfAborted();
+    verifyDestination();
+    if (receipt?.version !== 1 || receipt.operationId !== id || receipt.serverInstanceId !== serverId ||
+        receipt.destinationAccountId !== destinationAccountId || receipt.state !== "committed" ||
+        typeof receipt.committedAt !== "string" || !Number.isFinite(Date.parse(receipt.committedAt)) ||
+        !receipt.transferred || typeof receipt.transferred !== "object" || Array.isArray(receipt.transferred) ||
+        Object.values(receipt.transferred).some((count) => !Number.isSafeInteger(count) || count < 0))
+      throw new Error("The committed account transfer could not be verified.");
+
+    const source = scopeFor(sourceAccountId);
+    if ([this.running, this.preparing].some((job) => job?.scope === source || job?.scope === profile.scope))
+      throw new Error("Wait for active downloads before applying the account transfer.");
+    const result = this.store.applyAccountTransfer(id, source, profile.scope, cursor, approved);
+    if (!result.replayed) {
+      this.stopLocalStreams();
+      this.listRequest?.controller.abort();
+      this.emit();
+    }
+    return result;
   }
 
   async fetch(resource, options = {}) {
@@ -734,12 +813,14 @@ class DesktopDownloads {
         serverId: info.serverInstanceId,
       };
       this.supported = info.profiles ?? [];
+      this.desktopSyncContinuity = info.desktopSyncContinuity === true;
       this.clockOffset = Number.isFinite(Date.parse(info.serverTime))
         ? Date.parse(info.serverTime) - Date.now()
         : null;
       this.authenticated = true;
       this.authenticationPending = undefined;
       this.store.set(this.profileKey, this.profile);
+      void this.accountTransfer.recover().catch(() => {});
       void this.refreshLists(reconnecting);
       void this.sync();
       void this.refreshSeries();
@@ -801,6 +882,8 @@ class DesktopDownloads {
   }
 
   queueEntries(scope, items) {
+    if (this.accountTransfer.stagedScope(scope))
+      throw new Error("Downloads are staged for an account transfer.");
     const known = new Set(this.store.list(scope).map((entry) => entry.itemId));
     const entries = [];
     for (const item of items) {
@@ -919,6 +1002,7 @@ class DesktopDownloads {
 
   saveSeriesEpisodes(scope, follow, episodes, isNew, signal) {
     signal.throwIfAborted();
+    if (this.accountTransfer.stagedScope(scope)) return;
     if (
       this.stopped ||
       this.offline ||
@@ -983,6 +1067,8 @@ class DesktopDownloads {
     const scope = this.profile?.scope;
     if (this.stopped || this.handoverPending || !scope)
       throw new Error("Sign in to manage series downloads.");
+    if (this.accountTransfer.stagedScope(scope))
+      throw new Error("Downloads are staged for an account transfer.");
 
     const follows = this.seriesFollows(scope);
     if (!enabled) {
@@ -1031,6 +1117,7 @@ class DesktopDownloads {
     )
       return;
     const scope = this.profile.scope;
+    if (this.accountTransfer.stagedScope(scope)) return;
     const follows = this.seriesFollows(scope);
     if (!follows.length) return;
 
@@ -1056,6 +1143,8 @@ class DesktopDownloads {
     if (this.handoverPending) throw new Error("Account handover is pending.");
     if (this.moving && action === "remove") throw Error("Moving downloads");
     const scope = this.profile?.scope;
+    if (this.accountTransfer.stagedScope(scope))
+      throw new Error("Downloads are staged for an account transfer.");
     const entry = scope && this.store.find(scope, id);
     if (!entry) return;
     if (action === "pause" && active.includes(entry.status)) {
@@ -1268,6 +1357,7 @@ class DesktopDownloads {
       return;
 
     const scope = this.profile.scope;
+    if (this.accountTransfer.stagedScope(scope)) return;
     const entry = this.store
       .list(scope)
       .reverse()
@@ -1726,6 +1816,7 @@ class DesktopDownloads {
   checkpoint(id, position, duration, complete) {
     if (this.handoverPending) throw new Error("Account handover is pending.");
     const scope = this.profile?.scope;
+    if (this.accountTransfer.stagedScope(scope)) return;
     const entry = scope && this.store.find(scope, id);
     if (
       entry?.status !== "saved" ||
@@ -1757,11 +1848,11 @@ class DesktopDownloads {
       positionSeconds: Math.min(position, duration),
       durationSeconds: duration,
     };
-    const current = this.store.get("sync:" + scope, {
-      deviceId: randomUUID(),
+    const current = this.store.get("sync:" + scope, null) ?? {
+      deviceId: this.store.installationDeviceId(this.upstream.href),
       sequence: 0,
       pending: [],
-    });
+    };
     const draft = {
       targetId: entry.itemId,
       kind: complete ? "complete" : "checkpoint",
@@ -1803,12 +1894,13 @@ class DesktopDownloads {
     )
       return;
     const { scope, serverId } = this.profile;
+    if (this.accountTransfer.stagedScope(scope)) return;
     const key = "sync:" + scope;
-    const state = this.store.get(key, {
-      deviceId: randomUUID(),
+    const state = this.store.get(key, null) ?? {
+      deviceId: this.store.installationDeviceId(this.upstream.href),
       sequence: 0,
       pending: [],
-    });
+    };
     const controller = new AbortController();
     this.syncController = controller;
     try {
@@ -1854,6 +1946,7 @@ class DesktopDownloads {
         new Set(operations.map((operation) => operation.sequence)).size !== operations.length
       ) throw new Error("Invalid account sync batch.");
       const acknowledged = new Set();
+      let newestAcknowledgement;
       for (const acknowledgement of result.acknowledgements) {
         const operation = acknowledgement && expected.get(acknowledgement.id);
         if (
@@ -1864,16 +1957,52 @@ class DesktopDownloads {
           !terminal.has(acknowledgement.outcome)
         ) throw new Error("Invalid account sync acknowledgement.");
         acknowledged.add(acknowledgement.id);
+        if (!newestAcknowledgement || acknowledgement.sequence > newestAcknowledgement.sequence)
+          newestAcknowledgement = acknowledgement;
       }
-      this.store.set("epochs:" + scope, {
-        historyEpoch: result.historyEpoch,
-        privacyEpoch: result.privacyEpoch,
-      });
       const latest = this.store.get(key, state);
+      if (latest.deviceId !== state.deviceId) return;
       latest.pending = latest.pending.filter((x) => !acknowledged.has(x.id));
-      this.store.set(key, latest);
+      if (newestAcknowledgement) {
+        const { sequence, id, continuityProof } = newestAcknowledgement;
+        if (typeof continuityProof === "string" && /^[a-f0-9]{64}$/.test(continuityProof))
+          latest.continuity = { sequence, operationId: id, continuityProof };
+        else delete latest.continuity;
+      }
+      this.store.transaction(() => {
+        this.store.set("epochs:" + scope, {
+          historyEpoch: result.historyEpoch,
+          privacyEpoch: result.privacyEpoch,
+        });
+        this.store.set(key, latest);
+      });
       if (acknowledged.size && !this.stopped && this.profile?.scope === scope)
         this.emit();
+      if (this.desktopSyncContinuity && this.authenticated && this.profile?.scope === scope &&
+          !this.handoverPending && !this.offline && latest.pending.length === 0 &&
+          latest.continuity?.sequence === latest.sequence &&
+          latest.deviceId !== this.store.installationDeviceId(this.upstream.href) &&
+          this.boundTransferScope !== scope) {
+        signal.throwIfAborted();
+        const response = await this.fetch("/api/account/consolidation-device-binding", {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            Origin: this.upstream.origin,
+          },
+          signal,
+          body: JSON.stringify({
+            serverInstanceId: serverId,
+            syncDeviceId: latest.deviceId,
+            ...latest.continuity,
+          }),
+        });
+        const binding = await response.json();
+        if (binding?.version === 1 && binding.bound === true &&
+            binding.serverInstanceId === serverId && binding.syncDeviceId === latest.deviceId)
+          this.boundTransferScope = scope;
+      }
     } catch {
       // Preserve assigned operation identities for idempotent retries.
     } finally {
