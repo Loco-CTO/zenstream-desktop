@@ -467,6 +467,70 @@ class DesktopDownloads {
     if (!this.offline) void this.probe();
   }
 
+  // Called only by the native account-transfer coordinator with a verified
+  // server receipt. Neither normal sign-in nor renderer input grants this right.
+  async recoverAccountTransfer(receipt) {
+    const { id, upstream, serverId, sourceAccountId, destinationAccountId,
+      sourceCursor, downloads } = receipt;
+    if (!idPattern.test(id ?? "") || upstream !== this.upstream.href ||
+        typeof serverId !== "string" || !serverId ||
+        typeof sourceAccountId !== "string" || !sourceAccountId ||
+        typeof destinationAccountId !== "string" || !destinationAccountId ||
+        sourceAccountId === destinationAccountId || !Array.isArray(downloads) ||
+        (sourceCursor !== null && (typeof sourceCursor?.deviceId !== "string" ||
+          !sourceCursor.deviceId || !Number.isSafeInteger(sourceCursor.sequence) ||
+          sourceCursor.sequence < 0)))
+      throw new Error("Invalid account transfer receipt.");
+
+    const seen = new Set();
+    const approved = downloads.map(({ itemId, sourceId, destinationId, choice }) => {
+      if (typeof itemId !== "string" || !itemId || seen.has(itemId) ||
+          !idPattern.test(sourceId ?? "") ||
+          (destinationId === null
+            ? choice !== "move"
+            : !idPattern.test(destinationId ?? "") || sourceId === destinationId ||
+              !["keep-source", "keep-destination"].includes(choice)))
+        throw new Error("Invalid download transfer decision.");
+      seen.add(itemId);
+      return { itemId, sourceId, destinationId, choice };
+    }).sort((a, b) => a.itemId < b.itemId ? -1 : a.itemId > b.itemId ? 1 : 0);
+    const cursor = sourceCursor && { deviceId: sourceCursor.deviceId, sequence: sourceCursor.sequence };
+    const scopeFor = (accountId) => {
+      const scoped = JSON.stringify([serverId, accountId, upstream]);
+      const legacy = JSON.stringify([serverId, accountId]);
+      if (this.store.get("scope-owner:" + legacy, null) !== upstream) return scoped;
+      if (this.store.list(scoped).length || this.store.get("sync:" + scoped, null))
+        throw new Error("Multiple local download scopes require review.");
+      return legacy;
+    };
+    const profile = this.profile;
+    const verifyDestination = () => {
+      if (this.stopped || this.handoverPending || this.offline || !this.authenticated ||
+          this.moving || !profile || this.profile !== profile || profile.serverId !== serverId ||
+          profile.accountId !== destinationAccountId || profile.scope !== scopeFor(destinationAccountId))
+        throw new Error("Sign in to the destination account on the reviewed server.");
+    };
+    verifyDestination();
+    const signal = AbortSignal.timeout(5000);
+    const capabilities = await this.json("/api/offline/capabilities", signal);
+    const { user } = await this.json("/api/auth/me", signal);
+    signal.throwIfAborted();
+    verifyDestination();
+    if (!capabilities.enabled || capabilities.serverInstanceId !== serverId || user?.id !== destinationAccountId)
+      throw new Error("The destination account or server could not be verified.");
+
+    const source = scopeFor(sourceAccountId);
+    if ([this.running, this.preparing].some((job) => job?.scope === source || job?.scope === profile.scope))
+      throw new Error("Wait for active downloads before applying the account transfer.");
+    const result = this.store.applyAccountTransfer(id, source, profile.scope, cursor, approved);
+    if (!result.replayed) {
+      this.stopLocalStreams();
+      this.listRequest?.controller.abort();
+      this.emit();
+    }
+    return result;
+  }
+
   async fetch(resource, options = {}) {
     if (this.handoverPending) throw new Error("Account handover is pending.");
     const handoverSignal = this.handoverController.signal;
