@@ -87,25 +87,27 @@ async function testSetup(installer, destination, evidence) {
     env: { ...process.env, ZENSTREAM_QUALIFICATION_FEED: "http://127.0.0.1:1" },
     stdio: "inherit",
   });
+  let page;
   try {
-    const page = await requireEventually(() => updatePage(profile), "custom packaged Setup window", 90000);
-    const title = () => evaluate(page, "document.querySelector('h1')?.textContent");
-    await requireEventually(async () => await title() === "Install ZenStream Desktop", "Setup welcome");
+    page = await requireEventually(() => updatePage(profile), "custom packaged Setup window", 90000);
+    const renderedPhase = () => evaluate(page, "document.querySelector('h1')?.textContent && window.updateUI?.snapshot().then(state => state.status)");
+    await requireEventually(async () => await renderedPhase() === "setup-welcome", "Setup welcome");
     await screenshot(page, evidence, "setup-01-welcome");
-    assert.equal(await evaluate(page, press("Continue")), true);
-    await requireEventually(async () => await title() === "Installation options", "Setup options");
+    const primary = "(() => { const button = document.querySelector('#primary'); if (!button || button.hidden || button.disabled) return false; button.click(); return true; })()";
+    await requireEventually(() => evaluate(page, primary), "Setup Continue control");
+    await requireEventually(async () => await renderedPhase() === "setup-options", "Setup options");
     await evaluate(page, `document.getElementById('directory').value = ${JSON.stringify(destination)}`);
     await screenshot(page, evidence, "setup-02-options");
-    assert.equal(await evaluate(page, press("Install")), true);
+    assert.equal(await evaluate(page, primary), true);
     const captured = new Set();
     const phases = new Map([
-      ["Installing ZenStream Desktop", "setup-03-installing"],
-      ["Verifying installation", "setup-04-verifying"],
-      ["ZenStream Desktop is ready", "setup-05-complete"],
+      ["setup-installing", "setup-03-installing"],
+      ["setup-verifying", "setup-04-verifying"],
+      ["setup-complete", "setup-05-complete"],
     ]);
     await requireEventually(async () => {
-      const stage = await title();
-      if (stage === "Installation options") {
+      const stage = await renderedPhase();
+      if (stage === "setup-options") {
         const error = await evaluate(page, "document.getElementById('setup-error').textContent");
         if (error) {
           await screenshot(page, evidence, "setup-error");
@@ -116,13 +118,21 @@ async function testSetup(installer, destination, evidence) {
         await screenshot(page, evidence, phases.get(stage));
         captured.add(stage);
       }
-      return stage === "ZenStream Desktop is ready";
+      return stage === "setup-complete";
     }, "custom Setup completion", 120000);
-    assert.ok(captured.has("Installing ZenStream Desktop"), "The packaged Setup installation screen was not captured.");
+    assert.ok(captured.has("setup-installing"), "The packaged Setup installation screen was not captured.");
     await evaluate(page, "document.getElementById('launch').checked = false");
-    assert.equal(await evaluate(page, press("Finish")), true);
+    assert.equal(await evaluate(page, primary), true);
     await requireEventually(() => child.exitCode !== null || child.signalCode !== null, "Setup exit", 15000);
     assert.equal(child.exitCode, 0);
+  } catch (error) {
+    if (page) {
+      await screenshot(page, evidence, "setup-last-observed").catch(() => {});
+      const state = await evaluate(page, "({ title: document.querySelector('h1')?.textContent, locale: document.documentElement.lang, hasBridge: !!window.updateUI })").catch(() => null);
+      await writeFile(join(evidence, "setup-last-state.json"), JSON.stringify(state, null, 2));
+      console.error("Last custom Setup state:", state);
+    }
+    throw error;
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill();
   }

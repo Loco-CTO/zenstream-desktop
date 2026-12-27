@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)] [string] $WebDirectory,
-    [Parameter(Mandatory)] [string] $EvidenceDirectory
+    [Parameter(Mandatory)] [string] $EvidenceDirectory,
+    [ValidateSet('upgrade','setup')] [string] $Mode = 'upgrade'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -73,7 +74,8 @@ module.exports = {
     $desktopSha = (git -C $desktop rev-parse HEAD).Trim()
     $webVersion = (Get-Content (Join-Path $web 'package.json') -Raw | ConvertFrom-Json).version
     $packages = @{}
-    foreach ($version in '1.13.0-rc.3', '1.13.0-rc.4') {
+    $versions = if ($Mode -eq 'setup') { @('1.13.0-rc.4') } else { @('1.13.0-rc.3', '1.13.0-rc.4') }
+    foreach ($version in $versions) {
         Write-Host "Building and signing disposable Desktop $version"
         $env:ZENSTREAM_BUILD_INFO = @{
             webSha = $webSha; desktopSha = $desktopSha; webVersion = $webVersion
@@ -88,6 +90,21 @@ module.exports = {
         }
     }
 
+    if ($Mode -eq 'setup') {
+        $destination = Join-Path $lab.FullName 'installed'
+        Write-Host 'Testing the registered custom installation'
+        node scripts/qualify-windows-upgrade.cjs install $packages['1.13.0-rc.4'] $destination $evidence.FullName
+        $actual = (Get-ItemProperty -LiteralPath $registration).InstallLocation
+        if ($actual -ne $destination) { throw 'Custom Setup did not use the selected destination.' }
+        $application = Get-AuthenticodeSignature -LiteralPath (Join-Path $actual 'ZenStream.exe')
+        if ($application.Status -ne 'Valid' -or $application.SignerCertificate.Thumbprint -ne $certificate.Thumbprint) {
+            throw 'The application installed by custom Setup does not have the designated signer.'
+        }
+        @{ desktopCommit = $desktopSha; webCommit = $webSha; registeredVersion = '1.13.0-rc.4'; sameCodeSigner = $certificate.Thumbprint } |
+            ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence.FullName 'signed-setup-verification.json')
+        return
+    }
+
     Copy-Item -LiteralPath (Join-Path $env:ZENSTREAM_QUALIFICATION_DIST 'win-unpacked/resources/renderer-build.json') `
         -Destination (Join-Path $env:ZENSTREAM_QUALIFICATION_DIST 'renderer-build.json')
     $env:DESKTOP_UPDATE_SIGNING_PRIVATE_KEY = Get-Content -LiteralPath $manifestKey -Raw
@@ -97,11 +114,10 @@ module.exports = {
     try { node scripts/sign-desktop-update.cjs $env:ZENSTREAM_QUALIFICATION_DIST x64 }
     finally { Remove-Item Env:DESKTOP_UPDATE_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue }
 
-    $destination = Join-Path $lab.FullName 'installed'
-    Write-Host 'Testing the registered custom installation'
-    node scripts/qualify-windows-upgrade.cjs install $packages['1.13.0-rc.3'] $destination $evidence.FullName
+    $setup = Start-Process -FilePath $packages['1.13.0-rc.3'] -ArgumentList '/S', '/currentuser' -PassThru
+    if (!$setup.WaitForExit(120000)) { throw 'The baseline installer did not finish.' }
+    if ($setup.ExitCode -ne 0) { throw "The baseline installer failed with exit code $($setup.ExitCode)." }
     $installation = (Get-ItemProperty -LiteralPath $registration).InstallLocation
-    if ($installation -ne $destination) { throw 'Custom Setup did not use the selected destination.' }
     $app = Join-Path $installation 'ZenStream.exe'
     $signed = Get-AuthenticodeSignature -LiteralPath $app
     if ($signed.Status -ne 'Valid' -or $signed.SignerCertificate.Thumbprint -ne $certificate.Thumbprint) {

@@ -20,6 +20,10 @@ jobs:
   signed-in-place-upgrade:
     runs-on: windows-latest
     timeout-minutes: 38
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [upgrade, setup]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -45,11 +49,11 @@ jobs:
         working-directory: web
       - name: Build signed disposable packages and run installed upgrade
         working-directory: desktop
-        run: ./scripts/qualify-windows-upgrade.ps1 -WebDirectory ../web -EvidenceDirectory ../upgrade-evidence
+        run: ./scripts/qualify-windows-upgrade.ps1 -WebDirectory ../web -EvidenceDirectory ../upgrade-evidence -Mode ${{ matrix.mode }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: desktop-signed-upgrade-evidence
+          name: desktop-signed-${{ matrix.mode }}-evidence
           path: upgrade-evidence/
           if-no-files-found: warn
           retention-days: 14
