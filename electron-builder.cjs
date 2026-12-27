@@ -81,6 +81,8 @@ module.exports = {
     perMachine: false,
     allowToChangeInstallationDirectory: true,
     deleteAppDataOnUninstall: false,
+    include: path.join(__dirname, "assets", "setup.nsh"),
+    installerSidebar: path.join(__dirname, "assets", "setup-sidebar.bmp"),
     artifactName: "ZenStream-Setup-${version}-${arch}.exe",
   },
   publish: {
