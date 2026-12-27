@@ -234,7 +234,6 @@ async function testUpgrade(executable, profile, directory, evidence) {
     const phases = new Map([
       ["Preparing the update", "04-preparing"],
       ["Waiting for ZenStream to close", "05-handover"],
-      ["Installing update", "06-installing"],
       ["Restarting ZenStream", "07-restarting"],
       ["Checking the new version", "08-verifying"],
       ["Update installed", "09-completed"],

@@ -47,6 +47,7 @@ if (process.argv.some((argument) => argument.startsWith("--zenstream-update-work
         if (window && await window.webContents.executeJavaScript(
           "document.querySelector('h1')?.textContent === 'Installing update'",
         )) {
+          await window.webContents.executeJavaScript("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done())))");
           const image = await window.webContents.capturePage();
           await writeFile(join(process.env.ZENSTREAM_QUALIFICATION_EVIDENCE, "06-installing.png"), image.toPNG());
           break;
