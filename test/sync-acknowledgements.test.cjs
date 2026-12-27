@@ -72,7 +72,7 @@ test("historical download queues bind from a durable acknowledgement after reope
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString());
-    observed.push([request.url, body]);
+    observed.push([request.url, body, request.headers.origin]);
     if (request.url === "/api/account/sync") {
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({
@@ -126,8 +126,10 @@ test("historical download queues bind from a durable acknowledgement after reope
   await client.sync();
   const bindings = observed.filter(([url]) => url.endsWith("/consolidation-device-binding"));
   assert.equal(bindings.length, 2);
-  for (const [, body] of bindings)
+  for (const [, body, suppliedOrigin] of bindings) {
     assert.deepEqual(body, { serverInstanceId: "server", syncDeviceId: "historical-queue", ...continuity });
+    assert.equal(suppliedOrigin, origin);
+  }
   assert.equal(client.store.get(key).deviceId, "historical-queue");
   assert.equal(client.store.get(key).sequence, 42);
   assert.equal(client.boundTransferScope, "existing-profile");

@@ -1968,11 +1968,21 @@ class DesktopDownloads {
           latest.deviceId !== this.store.installationDeviceId(this.upstream.href) &&
           this.boundTransferScope !== scope) {
         signal.throwIfAborted();
-        const binding = await this.json("/api/account/consolidation-device-binding", signal, {
-          serverInstanceId: serverId,
-          syncDeviceId: latest.deviceId,
-          ...latest.continuity,
+        const response = await this.fetch("/api/account/consolidation-device-binding", {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            Origin: this.upstream.origin,
+          },
+          signal,
+          body: JSON.stringify({
+            serverInstanceId: serverId,
+            syncDeviceId: latest.deviceId,
+            ...latest.continuity,
+          }),
         });
+        const binding = await response.json();
         if (binding?.version === 1 && binding.bound === true &&
             binding.serverInstanceId === serverId && binding.syncDeviceId === latest.deviceId)
           this.boundTransferScope = scope;
