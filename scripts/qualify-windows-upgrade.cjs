@@ -2,9 +2,10 @@ const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const { createHash, generateKeyPairSync, randomBytes } = require("node:crypto");
 const { createReadStream, createWriteStream } = require("node:fs");
-const { mkdir, readFile, readdir, stat, writeFile } = require("node:fs/promises");
+const { mkdir, readFile, readdir, rm, stat, writeFile } = require("node:fs/promises");
 const { createServer } = require("node:http");
 const { once } = require("node:events");
+const { tmpdir } = require("node:os");
 const { dirname, join, resolve } = require("node:path");
 const { setTimeout: wait } = require("node:timers/promises");
 
@@ -76,6 +77,55 @@ async function screenshot(page, evidence, name) {
 
 function press(button) {
   return `(() => { const button = [...document.querySelectorAll('button')].find((item) => !item.hidden && !item.disabled && item.innerText === ${JSON.stringify(button)}); if (!button) return false; button.click(); return true; })()`;
+}
+
+async function testSetup(installer, destination, evidence) {
+  const profile = join(tmpdir(), "zenstream-setup-ui");
+  await rm(join(profile, "DevToolsActivePort"), { force: true });
+  const child = spawn(installer, [], {
+    cwd: dirname(installer),
+    env: { ...process.env, ZENSTREAM_QUALIFICATION_FEED: "http://127.0.0.1:1" },
+    stdio: "inherit",
+  });
+  try {
+    const page = await requireEventually(() => updatePage(profile), "custom packaged Setup window", 90000);
+    const title = () => evaluate(page, "document.querySelector('h1')?.textContent");
+    await requireEventually(async () => await title() === "Install ZenStream Desktop", "Setup welcome");
+    await screenshot(page, evidence, "setup-01-welcome");
+    assert.equal(await evaluate(page, press("Continue")), true);
+    await requireEventually(async () => await title() === "Installation options", "Setup options");
+    await evaluate(page, `document.getElementById('directory').value = ${JSON.stringify(destination)}`);
+    await screenshot(page, evidence, "setup-02-options");
+    assert.equal(await evaluate(page, press("Install")), true);
+    const captured = new Set();
+    const phases = new Map([
+      ["Installing ZenStream Desktop", "setup-03-installing"],
+      ["Verifying installation", "setup-04-verifying"],
+      ["ZenStream Desktop is ready", "setup-05-complete"],
+    ]);
+    await requireEventually(async () => {
+      const stage = await title();
+      if (stage === "Installation options") {
+        const error = await evaluate(page, "document.getElementById('setup-error').textContent");
+        if (error) {
+          await screenshot(page, evidence, "setup-error");
+          throw new Error(error);
+        }
+      }
+      if (phases.has(stage) && !captured.has(stage)) {
+        await screenshot(page, evidence, phases.get(stage));
+        captured.add(stage);
+      }
+      return stage === "ZenStream Desktop is ready";
+    }, "custom Setup completion", 120000);
+    assert.ok(captured.has("Installing ZenStream Desktop"), "The packaged Setup installation screen was not captured.");
+    await evaluate(page, "document.getElementById('launch').checked = false");
+    assert.equal(await evaluate(page, press("Finish")), true);
+    await requireEventually(() => child.exitCode !== null || child.signalCode !== null, "Setup exit", 15000);
+    assert.equal(child.exitCode, 0);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+  }
 }
 
 async function startFeed(directory, manifest) {
@@ -240,6 +290,8 @@ async function main() {
     await writeFile(trustPath, `module.exports = Object.freeze([${JSON.stringify(pem)}]);\n`);
   } else if (action === "run" && arguments_.length === 4) {
     await testUpgrade(...arguments_.map((value) => resolve(value)));
+  } else if (action === "install" && arguments_.length === 3) {
+    await testSetup(...arguments_.map((value) => resolve(value)));
   } else throw new Error("Invalid signed upgrade qualification command.");
 }
 

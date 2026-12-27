@@ -86,10 +86,10 @@ module.exports = {
     try { node scripts/sign-desktop-update.cjs $env:ZENSTREAM_QUALIFICATION_DIST x64 }
     finally { Remove-Item Env:DESKTOP_UPDATE_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue }
 
-    $setup = Start-Process -FilePath $packages['1.13.0-rc.3'] -ArgumentList '/S', '/currentuser' -PassThru
-    if (!$setup.WaitForExit(120000)) { throw 'The baseline installer did not finish.' }
-    if ($setup.ExitCode -ne 0) { throw "The baseline installer failed with exit code $($setup.ExitCode)." }
+    $destination = Join-Path $lab.FullName 'installed'
+    node scripts/qualify-windows-upgrade.cjs install $packages['1.13.0-rc.3'] $destination $evidence.FullName
     $installation = (Get-ItemProperty -LiteralPath $registration).InstallLocation
+    if ($installation -ne $destination) { throw 'Custom Setup did not use the selected destination.' }
     $app = Join-Path $installation 'ZenStream.exe'
     $signed = Get-AuthenticodeSignature -LiteralPath $app
     if ($signed.Status -ne 'Valid' -or $signed.SignerCertificate.Thumbprint -ne $certificate.Thumbprint) {
