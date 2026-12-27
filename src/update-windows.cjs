@@ -9,6 +9,7 @@ const uninstall = `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall
 const runKey = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const recovery = "ZenStreamDesktopUpdateRecovery";
 const utilities = join(process.env.SystemRoot || "C:\\Windows", "System32");
+const windowsPowerShell = join(utilities, "WindowsPowerShell", "v1.0");
 
 async function reg(...args) {
   const { stdout } = await exec(join(utilities, "reg.exe"), [...args, "/reg:64"], {
@@ -73,10 +74,16 @@ async function verifyPublisher(reference, other) {
     if ($reference.Status -ne 'Valid' -or $other.Status -ne 'Valid' -or
         $reference.SignerCertificate.Subject -ne $other.SignerCertificate.Subject) { exit 1 }
   `;
-  await exec(join(utilities, "WindowsPowerShell", "v1.0", "powershell.exe"), [
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== "psmodulepath"));
+  await exec(join(windowsPowerShell, "powershell.exe"), [
     "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64"),
   ], {
-    env: { ...process.env, ZENSTREAM_REFERENCE_EXE: reference, ZENSTREAM_PAYLOAD_EXE: other },
+    env: {
+      ...env,
+      PSModulePath: join(windowsPowerShell, "Modules"),
+      ZENSTREAM_REFERENCE_EXE: reference,
+      ZENSTREAM_PAYLOAD_EXE: other,
+    },
     windowsHide: true,
     timeout: 45000,
   });
