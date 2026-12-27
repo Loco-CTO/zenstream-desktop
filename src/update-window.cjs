@@ -1,11 +1,25 @@
 const { BrowserWindow, ipcMain } = require("electron");
 const { randomUUID } = require("node:crypto");
+const { realpathSync } = require("node:fs");
 const { join } = require("node:path");
-const { pathToFileURL } = require("node:url");
+const { fileURLToPath } = require("node:url");
+
+function canonicalFile(path) {
+  const resolved = realpathSync.native(path);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function frameLoadsFile(frame, expected) {
+  try {
+    if (!frame || frame.parent) return false;
+    const url = new URL(frame.url);
+    return url.protocol === "file:" && !url.search && !url.hash && canonicalFile(fileURLToPath(url)) === expected;
+  } catch { return false; }
+}
 
 function createUpdateWindow({ parent, icon, locale = "en", actions, setup = false }) {
   const page = join(process.resourcesPath, "update-ui", "index.html");
-  const shortcut = pathToFileURL(page).href;
+  const source = canonicalFile(page);
   const channel = `desktop-update-window:${randomUUID()}`;
   const window = new BrowserWindow({
     parent,
@@ -32,8 +46,7 @@ function createUpdateWindow({ parent, icon, locale = "en", actions, setup = fals
   });
   window.setMenu(null);
   ipcMain.handle(channel, (event, action, value) => {
-    if (event.sender !== window.webContents || event.senderFrame?.url !== shortcut ||
-        event.sender.mainFrame !== event.senderFrame) {
+    if (event.sender !== window.webContents || !frameLoadsFile(event.senderFrame, source)) {
       throw new Error("Invalid update window caller.");
     }
     if (action === "close") return window.close();

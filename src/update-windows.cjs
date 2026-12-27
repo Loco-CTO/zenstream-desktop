@@ -74,7 +74,7 @@ async function verifyPublisher(reference, other) {
         $reference.SignerCertificate.Subject -ne $other.SignerCertificate.Subject) { exit 1 }
   `;
   await exec(join(utilities, "WindowsPowerShell", "v1.0", "powershell.exe"), [
-    "-NoProfile", "-NonInteractive", "-Command", script,
+    "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64"),
   ], {
     env: { ...process.env, ZENSTREAM_REFERENCE_EXE: reference, ZENSTREAM_PAYLOAD_EXE: other },
     windowsHide: true,

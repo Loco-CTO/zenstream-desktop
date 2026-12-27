@@ -58,4 +58,19 @@ if (process.argv.some((argument) => argument.startsWith("--zenstream-update-work
   };
 }
 
+const updater = require("./src/update-worker.cjs");
+const prepare = updater.prepareHandoff;
+updater.prepareHandoff = async (options) => {
+  try { return await prepare(options); }
+  catch (error) {
+    const evidence = process.env.ZENSTREAM_QUALIFICATION_EVIDENCE;
+    if (evidence) {
+      await writeFile(join(evidence, "handoff-failure.json"), JSON.stringify({
+        code: error.code, message: error.message, stderr: error.stderr?.slice(0, 1000),
+      }, null, 2)).catch(() => {});
+    }
+    throw error;
+  }
+};
+
 require("./src/bootstrap.cjs");
