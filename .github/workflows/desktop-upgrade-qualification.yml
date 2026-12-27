@@ -7,9 +7,14 @@ on:
       - 'scripts/sign-desktop-update.cjs'
       - 'assets/setup.nsh'
       - 'electron-builder.cjs'
+      - 'deploy/web-revision.txt'
+      - 'src/account-transfer.cjs'
       - 'src/bootstrap.cjs'
+      - 'src/downloads.cjs'
       - 'src/main.cjs'
+      - 'src/preload.cjs'
       - 'src/project-updates.cjs'
+      - 'src/store.cjs'
       - 'src/update-*/**'
       - 'src/update-*.cjs'
 
@@ -30,10 +35,19 @@ jobs:
           path: desktop
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+      - name: Read the candidate renderer revision
+        id: renderer
+        shell: pwsh
+        run: |
+          $revision = (Get-Content -LiteralPath 'desktop/deploy/web-revision.txt' -Raw).Trim()
+          if ($revision -cnotmatch '^[0-9a-f]{40}$') {
+            throw 'The Desktop renderer pin must be a full lowercase Git revision.'
+          }
+          "revision=$revision" >> $env:GITHUB_OUTPUT
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: Loco-CTO/zenstream
-          ref: 66b72978965139f50325710f9f7af1c34cd1a3b6
+          ref: ${{ steps.renderer.outputs.revision }}
           path: web
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
