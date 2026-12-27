@@ -239,7 +239,9 @@ async function testUpgrade(executable, profile, directory, evidence) {
       ["Checking the new version", "08-verifying"],
       ["Update installed", "09-completed"],
     ]);
-    await requireEventually(async () => {
+    const completed = await requireEventually(async () => {
+      const failure = await readFile(join(evidence, "handoff-failure.json"), "utf8").catch(() => null);
+      if (failure) return { failure };
       const view = await updatePage(workerProfile);
       if (!view) return false;
       const phase = await evaluate(view, "document.querySelector('h1')?.textContent");
@@ -247,8 +249,10 @@ async function testUpgrade(executable, profile, directory, evidence) {
         await screenshot(view, evidence, phases.get(phase));
         observed.add(phase);
       }
-      return phase === "Update installed";
+      if (phase === "Update installed") return { ok: true };
+      if (phase === "Update could not finish" || phase === "Previous version restored") return { failure: phase };
     }, "standalone updater completion", 300000);
+    assert.ok(completed.ok, completed.failure);
 
     const upgraded = await requireEventually(async () => {
       const page = await appPage(profile);

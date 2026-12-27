@@ -1,6 +1,11 @@
 const { spawn } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
-const { cp, mkdir, readFile, readdir, writeFile } = require("node:fs/promises");
+const { mkdir, readFile, readdir, writeFile } = require("node:fs/promises");
+// Electron's normal fs API treats app.asar as a mounted archive. An updater
+// has to copy the original archive bytes to preserve the executable's seal.
+const { cp, copyFile } = process.versions.electron
+  ? require("original-fs").promises
+  : require("node:fs/promises");
 const { basename, dirname, join, resolve } = require("node:path");
 const { setTimeout: wait } = require("node:timers/promises");
 const { createUpdateWindow } = require("./update-window.cjs");
@@ -53,7 +58,7 @@ async function copyRuntime(from, to) {
   }
   await cp(join(from, "locales"), join(to, "locales"), { recursive: true });
   await mkdir(join(to, "resources"));
-  await cp(join(from, "resources", "app.asar"), join(to, "resources", "app.asar"));
+  await copyFile(join(from, "resources", "app.asar"), join(to, "resources", "app.asar"));
   await cp(join(from, "resources", "update-ui"), join(to, "resources", "update-ui"), { recursive: true });
 }
 
