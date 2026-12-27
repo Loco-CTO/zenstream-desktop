@@ -225,23 +225,8 @@ function installBridge() {
     snapshot: () => service?.snapshot() ?? disconnectedSnapshot,
     stageAccountTransfer: async (operationId) => {
       const currentService = service;
-      const currentProfile = service?.profile;
-      if (!currentService || switching || folderPending || !currentProfile)
+      if (!currentService || switching || folderPending || !currentService.profile)
         throw new Error("Sign in online to stage the account transfer.");
-      const { response } = await dialog.showMessageBox(window, {
-        type: "question",
-        buttons: ["Stage downloads", "Cancel"],
-        defaultId: 1,
-        cancelId: 1,
-        title: "ZenStream",
-        message: "Stage this installation for account transfer?",
-        detail: "This pauses download and playback progress changes for the two accounts. " +
-          "When both accounts already have a copy of a title, the destination’s copy remains active. " +
-          "The server still requires both accounts to review and approve the transfer.",
-      });
-      if (response !== 0) return { state: "cancelled" };
-      if (service !== currentService || switching || currentService.profile?.scope !== currentProfile.scope)
-        throw new Error("The active download profile changed.");
       return currentService.accountTransfer.stage(operationId);
     },
     enqueue: (item) => service?.enqueue(item),
