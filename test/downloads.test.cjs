@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { randomBytes } = require("node:crypto");
-const { mkdtemp, open, rm } = require("node:fs/promises");
+const { mkdir, mkdtemp, open, rm, writeFile } = require("node:fs/promises");
 const { join } = require("node:path");
 const { tmpdir } = require("node:os");
 const { setTimeout: delay } = require("node:timers/promises");
@@ -34,11 +34,92 @@ test("local byte ranges accept seeking and suffixes and reject malformed request
   assert.equal(byteRange("bytes=0-4,8-9", 50), null);
 });
 
-test("transient failures debounce, recovery restores the profile and rejection locks it", async (t) => {
+test("a refreshable access-token expiry keeps the active inventory and local stream", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-auth-transition-"));
+  let access = "valid";
+  let account = "owner";
+  const connectivity = [];
+  const server = require("node:http").createServer((req, res) => {
+    const identity = req.url === "/api/auth/me";
+    const status = access === "unavailable" ? 503 : identity && access !== "valid" ? 401 : 200;
+    res.writeHead(status, {
+      "Content-Type": "application/json",
+    });
+    res.end(JSON.stringify(identity
+      ? { user: { id: account, username: "Fixture" } }
+      : { enabled: true, serverInstanceId: "fixture" }));
+  });
+  const origin = await listen(server);
+  const client = new DesktopDownloads({
+    directory,
+    origin,
+    upstream: new URL(origin),
+    changed() {},
+    diagnostics: { record: (event, data) => {
+      if (event === "connectivity.changed") connectivity.push(data.state);
+    } },
+    cookies: {
+      get: async ({ url }) => url.endsWith("/api/auth/refresh") && access !== "gone"
+        ? [{ name: "zenstream-refresh", value: "fixture-refresh-only" }]
+        : [],
+    },
+  });
+  t.after(async () => {
+    client.stop();
+    server.closeAllConnections();
+    server.close();
+    client.store.db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await client.probe();
+  const scope = client.profile.scope;
+  const id = "00000000-0000-4000-8000-000000000001";
+  const content = Buffer.from("fixture-download");
+  const folder = client.store.folder(id);
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, "media"), content);
+  client.store.write(scope, {
+    id, itemId: "fixture-item", status: "saved", total: content.length,
+    mime: "video/mp4", files: { media: true, subtitles: [] },
+  });
+  const range = () => client.local(new Request(`zenstream-local://downloads/${id}/media`, {
+    headers: { Range: "bytes=0-6" },
+  }));
+  const initial = await range();
+  assert.equal(initial.status, 206);
+  assert.equal(await initial.text(), "fixture");
+  access = "expired";
+  await client.probe();
+  const streaming = await range();
+  assert.deepEqual(
+    { entry: client.snapshot().entries[0]?.id, rangeStatus: streaming.status },
+    { entry: id, rangeStatus: 206 },
+  );
+  assert.equal(await streaming.text(), "fixture");
+  client.expireAuthentication("another-user");
+  assert.equal(client.snapshot().entries[0]?.id, id);
+  access = "unavailable";
+  await client.probe();
+  await client.probe();
+  assert.equal(connectivity.at(-1), "unavailable");
+  assert.equal(client.snapshot().entries[0]?.id, id);
+  access = "valid";
+  await client.probe();
+  assert.equal(client.snapshot().authenticated, true);
+  assert.equal(client.snapshot().entries[0]?.id, id);
+  account = "another-user";
+  await client.probe();
+  assert.deepEqual(client.snapshot().entries, []);
+  assert.equal((await range()).status, 404);
+  assert.equal(client.store.find(scope, id)?.status, "saved");
+});
+
+test("transient failures and credential rejection preserve the scope, while verified revocation locks it", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "zenstream-reachability-"));
   let status = 200;
   let account = "me";
   let capabilities = 200;
+  let revoked;
   const server = require("node:http").createServer((req, res) => {
     res.writeHead(
       req.url.includes("/auth/")
@@ -51,7 +132,7 @@ test("transient failures debounce, recovery restores the profile and rejection l
     res.end(
       JSON.stringify(
         req.url.includes("/auth/")
-          ? { user: { id: account, username: "Owner" } }
+          ? revoked ? { detail: revoked } : { user: { id: account, username: "Owner" } }
           : { enabled: true, serverInstanceId: "server" },
       ),
     );
@@ -77,12 +158,12 @@ test("transient failures debounce, recovery restores the profile and rejection l
   await client.checkAvailability();
   assert.equal(client.snapshot().serverAvailable, true);
   assert.equal(client.snapshot().offline, true);
-  for (const code of [503, 401]) {
+  for (const code of [503, 401, 403]) {
     status = code;
     await client.setOffline(false);
     assert.equal(client.snapshot().offline, true);
     assert.equal(client.snapshot().profile, "Owner");
-    assert.equal(client.snapshot().reconnectIssue, code === 401 ? "authentication" : "unavailable");
+    assert.equal(client.snapshot().reconnectIssue, code === 503 ? "unavailable" : "authentication");
   }
   status = 200;
   await client.setOffline(false);
@@ -96,6 +177,18 @@ test("transient failures debounce, recovery restores the profile and rejection l
   status = 200;
   await client.probe();
   assert.equal(client.snapshot().authenticated, true);
+  await client.setOffline(true);
+  status = 401;
+  revoked = { code: "SESSION_REVOKED", accountId: "me", serverInstanceId: "other" };
+  await client.setOffline(false);
+  assert.equal(client.snapshot().profile, "Owner");
+  revoked.serverInstanceId = "server";
+  await client.setOffline(false);
+  assert.equal(client.snapshot().profile, null, "a matching revocation must lock the profile");
+  status = 200;
+  revoked = undefined;
+  await client.probe();
+  assert.equal(client.snapshot().authenticated, true);
   account = "new-user";
   capabilities = 503;
   await client.probe();
@@ -105,7 +198,9 @@ test("transient failures debounce, recovery restores the profile and rejection l
   assert.equal(client.snapshot().authenticated, true);
   status = 401;
   await client.probe();
-  assert.equal(client.snapshot().profile, null);
+  client.expireAuthentication("new-user");
+  assert.equal(client.snapshot().profile, "Owner");
+  assert.equal(client.snapshot().authenticated, false);
   assert.deepEqual(client.snapshot().entries, []);
 });
 
@@ -119,13 +214,16 @@ test("downloads resume from disk and play with subtitles after restarting offlin
   });
   const address = await listen(server);
   const directory = await mkdtemp(join(tmpdir(), "zenstream-downloads-"));
+  let cookiePresent = true;
   const settings = {
     upstream: new URL(address),
     origin: address,
     directory,
     changed() {},
     cookies: {
-      get: async () => [{ name: "zenstream-session", value: "preview-only" }],
+      get: async () => cookiePresent ? [{ name: "zenstream-session", value: "preview-only" }] : [],
+      remove: async () => { cookiePresent = false; },
+      flushStore: async () => {},
     },
   };
   const desktop = new DesktopDownloads(settings);
@@ -236,6 +334,7 @@ test("downloads resume from disk and play with subtitles after restarting offlin
     200,
   );
   await restored.lock();
+  assert.equal(cookiePresent, false);
   assert.equal(restored.snapshot().pendingSync, 0);
   assert.equal(restored.snapshot().entries.length, 0);
   assert.equal((await restored.local(new Request(entry.url))).status, 404);

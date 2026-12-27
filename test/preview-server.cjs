@@ -183,7 +183,9 @@ function previewServer({
         json(response, {
           historyEpoch: 0,
           privacyEpoch: 0,
-          acknowledgements: body.operations.map(({ id }) => ({ id })),
+          acknowledgements: body.operations.map(({ id, sequence, targetId }) => ({
+            id, sequence, targetId, outcome: "applied",
+          })),
         });
         return;
       }

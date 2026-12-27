@@ -1,10 +1,10 @@
 {
   "name": "zenstream-desktop",
   "homepage": "https://zenstream.dev/download/desktop/",
-  "version": "1.13.0",
+  "version": "1.13.0-rc.4",
   "private": true,
   "license": "AGPL-3.0-or-later",
-  "main": "src/main.cjs",
+  "main": "src/bootstrap.cjs",
   "scripts": {
     "smoke": "node scripts/smoke.cjs",
     "start": "electron .",
@@ -12,7 +12,7 @@
     "dist:win": "node scripts/package.cjs"
   },
   "devDependencies": {
-    "electron": "45.8.0",
+    "electron": "45.8.2",
     "electron-builder": "26.18.0"
   },
   "dependencies": {
@@ -25,5 +25,8 @@
     "electron-updater": {
       "semver": "7.8.6"
     }
+  },
+  "optionalDependencies": {
+    "koffi": "3.5.1"
   }
 }

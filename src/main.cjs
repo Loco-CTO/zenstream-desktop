@@ -7,6 +7,8 @@ const {
   ipcMain,
   nativeImage,
   protocol,
+  session: electronSession,
+  shell,
 } = require("electron");
 const { spawn } = require("node:child_process");
 const { createHash, randomUUID } = require("node:crypto");
@@ -17,16 +19,30 @@ const { join, resolve } = require("node:path");
 const { setTimeout: wait } = require("node:timers/promises");
 const {
   createGateway,
+  createStagingGateway,
   listen,
   serverUrl,
   windowHeader,
 } = require("./gateway.cjs");
 const { DesktopDownloads } = require("./downloads.cjs");
+const { stageAuthentication } = require("./staged-auth.cjs");
+const { signInHandover } = require("./sign-in-handover.cjs");
+const {
+  promote: promoteCookies,
+  recover: recoverCookies,
+  acknowledge: acknowledgeCookies,
+  pendingAcknowledgement,
+  cleanupBackups,
+} = require("./cookie-handover.cjs");
 const { DownloadStore } = require("./store.cjs");
+const { Diagnostics, errorCode } = require("./diagnostics.cjs");
 const { createTaskbarPlayback } = require("./taskbar-playback.cjs");
 const { installPictureInPicture } = require("./picture-in-picture.cjs");
 const { createAppScaling } = require("./app-scaling.cjs");
+const { showWindow } = require("./window-handover.cjs");
 const { projectUpdates } = require("./project-updates.cjs");
+const { createUpdateWindow } = require("./update-window.cjs");
+const { prepareHandoff, acknowledgeStartup, resumeOnLaunch } = require("./update-worker.cjs");
 const projectUpdateTrust = require("./update-trust.cjs");
 const {
   serverProfiles,
@@ -34,6 +50,7 @@ const {
   resolveServerAddress,
   readServerAddress,
   saveServerAddress,
+  stageServerAddress,
 } = require("./server-address.cjs");
 
 protocol.registerSchemesAsPrivileged([
@@ -60,11 +77,16 @@ let service;
 let upstream;
 let store;
 let desktopUpdates;
+let updateWindow;
+let diagnostics;
+let quitting = false;
+let diagnosticsDrained = false;
 let addressFile;
 let switching = false;
 let folderPending = false,
   quitAfterMove = false;
 let activeWindowKey;
+let handoverWindowId;
 const mediaSessions = new WeakSet();
 const disconnectedSnapshot = {
   profile: null,
@@ -112,13 +134,18 @@ async function startWeb(directory, orchestrator) {
     },
   );
   web.stdout?.on("data", (chunk) => process.stdout.write(chunk));
-  web.stderr?.on("data", (chunk) => process.stderr.write(chunk));
+  web.stderr?.on("data", (chunk) => {
+    process.stderr.write(chunk);
+    diagnostics?.record("web.stderr", {}, { interval: 1000 });
+  });
   let exited = false;
   web.once("exit", () => {
     exited = true;
+    if (!quitting) diagnostics?.record("web.exited");
   });
-  web.once("error", () => {
+  web.once("error", (error) => {
     exited = true;
+    diagnostics?.record("web.exited", { code: errorCode(error) });
   });
   for (let count = 0; count < 120 && !exited; count += 1) {
     if (
@@ -137,6 +164,23 @@ async function startWeb(directory, orchestrator) {
   throw new Error("The bundled ZenStream Web server could not start.");
 }
 
+async function openUpdateDownload() {
+  const snapshot = desktopUpdates.snapshot();
+  if (!snapshot.canInstall || !["available", "downloading", "download-failed"].includes(snapshot.status)) {
+    return snapshot;
+  }
+  if (updateWindow && !updateWindow.isDestroyed()) {
+    updateWindow.show();
+    updateWindow.focus();
+    return snapshot;
+  }
+  const view = createUpdateWindow({ parent: window, icon: windowIcon, locale: app.getLocale(), actions: desktopUpdates });
+  updateWindow = view.window;
+  updateWindow.once("closed", () => { if (updateWindow === view.window) updateWindow = undefined; });
+  await view.ready;
+  return desktopUpdates.snapshot();
+}
+
 function installBridge() {
   for (const method of [
     "snapshot",
@@ -146,11 +190,20 @@ function installBridge() {
     "cancel",
     "apply",
   ]) {
-    ipcMain.handle("desktop-updates:" + method, (event, value) => {
+    ipcMain.handle("desktop-updates:" + method, async (event, value) => {
       verify(event);
-      return method === "configure"
-        ? desktopUpdates.configure(value)
-        : desktopUpdates[method]();
+      try {
+        let result;
+        if (method === "configure") result = await desktopUpdates.configure(value);
+        else if (method === "download" && app.isPackaged) result = await openUpdateDownload();
+        else result = await desktopUpdates[method]();
+        if (["check", "download", "cancel", "apply"].includes(method))
+          diagnostics?.record("updates.action", { operation: method });
+        return result;
+      } catch (error) {
+        diagnostics?.record("ipc.failed", { operation: method, code: errorCode(error) });
+        throw error;
+      }
     });
   }
   const methods = {
@@ -172,6 +225,12 @@ function installBridge() {
       }
     },
     snapshot: () => service?.snapshot() ?? disconnectedSnapshot,
+    stageAccountTransfer: async (operationId) => {
+      const currentService = service;
+      if (!currentService || switching || folderPending || !currentService.profile)
+        throw new Error("Sign in online to stage the account transfer.");
+      return currentService.accountTransfer.stage(operationId);
+    },
     enqueue: (item) => service?.enqueue(item),
     followSeries: (id, enabled) => service?.followSeries(id, enabled),
     action: (id, action) => service?.action(id, action),
@@ -179,7 +238,20 @@ function installBridge() {
       service?.checkpoint(id, position, duration, complete),
     settings: (quality) => service?.updateQuality(quality),
     offline: (enabled) => service?.setOffline(enabled),
-    lock: () => service?.lock(),
+    expireAuthentication: (accountId) => {
+      if (switching) throw new Error("Account handover is in progress.");
+      return service?.expireAuthentication(accountId);
+    },
+    prepareLogout: () => {
+      if (switching) throw new Error("Account handover is in progress.");
+      if (!service) throw new Error("Desktop account scope is unavailable.");
+      return service.prepareLogout();
+    },
+    lock: () => {
+      if (switching) throw new Error("Account handover is in progress.");
+      if (!service) throw new Error("Desktop account scope is unavailable.");
+      return service.lock();
+    },
   };
   const verify = (event) => {
     const frame = event.senderFrame;
@@ -202,11 +274,175 @@ function installBridge() {
     return url;
   };
   for (const [name, handler] of Object.entries(methods)) {
-    ipcMain.handle("downloads:" + name, (event, ...args) => {
-      verify(event);
-      return handler(...args);
+    ipcMain.handle("downloads:" + name, async (event, ...args) => {
+      const started = Date.now();
+      try {
+        verify(event);
+        return await handler(...args);
+      } catch (error) {
+        const code = errorCode(error);
+        diagnostics?.record(code === "TimeoutError" ? "ipc.timed-out" : "ipc.failed", {
+          operation: name, durationMs: Date.now() - started, code,
+        }, { interval: 1000 });
+        throw error;
+      }
     });
   }
+  const openBackup = async (name) => electronSession.fromPartition(name);
+  ipcMain.handle("auth:sign-in", async (event, username, password) => {
+    verify(event);
+    if (switching || folderPending || !service || !upstream || service.handoverPending)
+      throw new Error("Account sign-in is unavailable right now.");
+    if (typeof username !== "string" || !username || username.length > 1024 ||
+        typeof password !== "string" || !password || password.length > 4096)
+      throw new Error("Invalid sign-in details.");
+    switching = true;
+    const current = window;
+    const currentService = service;
+    const address = upstream;
+    const primary = current.webContents.session;
+    try {
+      await signInHandover({
+        store, upstream: address.href, origin: gateway.origin, primary, openBackup,
+        stageLogin: async () => {
+          const stagedGateway = await createStagingGateway(() => address);
+          const stagedSession = electronSession.fromPartition("zenstream-sign-in-" + randomUUID());
+          try {
+            const stage = await stageAuthentication({
+              session: stagedSession, origin: stagedGateway.origin, windowHeader,
+              windowKey: stagedGateway.key, credentials: {
+                username, password,
+                device: {
+                  deviceId: store.installationDeviceId(address.href),
+                  deviceType: "desktop",
+                  clientName: "ZenStream Desktop",
+                  clientVersion: app.getVersion(),
+                },
+              },
+              signal: AbortSignal.timeout(30000),
+            });
+            const dispose = stage.dispose;
+            stage.dispose = async () => { try { await dispose(); } finally { stagedGateway.close(); } };
+            return stage;
+          } catch (error) {
+            stagedGateway.close();
+            throw error;
+          }
+        },
+        assertCurrent: () => {
+          verify(event);
+          if (window !== current || service !== currentService || upstream !== address)
+            throw new Error("The sign-in window changed.");
+        },
+        assertAcknowledgement: () => { throw new Error("A fresh renderer must acknowledge sign-in."); },
+        enterQuarantine: () => { currentService.beginSignInHandover(); gateway.disconnect(); },
+        synchronizeProfile: () => currentService.synchronizeSignInHandover(),
+        leaveQuarantine: () => currentService.finishSignInHandover(),
+        promote: promoteCookies, recover: recoverCookies, acknowledge: acknowledgeCookies, cleanupBackups,
+      });
+      // The old renderer must be destroyed before the new account can be exposed.
+      setImmediate(() => {
+        void openWindow(address).catch((error) => {
+          diagnostics?.record("main.handover-failed", { code: errorCode(error) });
+          dialog.showErrorBox("Could not finish sign-in", "Restart ZenStream to resume sign-in.");
+        }).finally(() => { switching = false; });
+      });
+      return true;
+    } catch (error) {
+      switching = false;
+      throw error;
+    }
+  });
+  ipcMain.handle("auth:pending", (event) => {
+    verify(event);
+    if (!upstream || handoverWindowId !== event.sender.id) return null;
+    const pending = pendingAcknowledgement(store, upstream.href);
+    if (!pending) return null;
+    const { cookies: _cookies, ...publicPending } = pending;
+    return publicPending;
+  });
+  let acknowledgement;
+  let completedAcknowledgement;
+  ipcMain.handle("auth:acknowledge", async (event, nonce) => {
+    verify(event);
+    if (completedAcknowledgement?.windowId === event.sender.id && completedAcknowledgement.nonce === nonce)
+      return;
+    if (!upstream || handoverWindowId !== event.sender.id || !service)
+      throw new Error("Account handover is unavailable.");
+    if (acknowledgement) {
+      if (acknowledgement.windowId !== event.sender.id || acknowledgement.nonce !== nonce)
+        throw new Error("Another account handover is in progress.");
+      return acknowledgement.promise;
+    }
+    const pending = pendingAcknowledgement(store, upstream.href);
+    if (!pending || pending.nonce !== nonce)
+      throw new Error("Account handover does not match.");
+    const current = window;
+    const currentService = service;
+    const address = upstream.href;
+    const primary = current.webContents.session;
+    const promise = (async () => {
+      await acknowledgeCookies(store, address, pending, primary);
+      if (current !== window || currentService !== service || upstream?.href !== address)
+        throw new Error("The sign-in window changed.");
+      currentService.finishSignInHandover();
+      completedAcknowledgement = { windowId: event.sender.id, nonce };
+      handoverWindowId = undefined;
+      void cleanupBackups({ store, upstream: address, primary, openBackup }).catch(() => {});
+    })();
+    acknowledgement = { windowId: event.sender.id, nonce, promise };
+    try { return await promise; } finally { acknowledgement = undefined; }
+  });
+  ipcMain.handle("diagnostics:state", (event, verbose) => {
+    verify(event);
+    if (typeof verbose === "boolean") {
+      store.set("diagnostics-verbose", verbose);
+      diagnostics.verbose = verbose;
+    }
+    return {
+      desktopVersion: diagnostics.desktopVersion,
+      webVersion: diagnostics.webVersion,
+      verbose: diagnostics.verbose,
+    };
+  });
+  ipcMain.handle("diagnostics:open", async (event) => {
+    verify(event);
+    try {
+      await mkdir(diagnostics.directory, { recursive: true });
+      if (await shell.openPath(diagnostics.directory))
+        throw new Error("Could not open the diagnostics folder.");
+    } catch (error) {
+      diagnostics.record("ipc.failed", { operation: "open-logs", code: errorCode(error) });
+      throw new Error("Could not open the diagnostics folder.");
+    }
+  });
+  ipcMain.handle("diagnostics:export", async (event) => {
+    verify(event);
+    const { canceled, filePath } = await dialog.showSaveDialog(window, {
+      defaultPath: `ZenStream-diagnostics-${new Date().toISOString().slice(0, 10)}.jsonl.gz`,
+      filters: [{ name: "Gzip", extensions: ["gz"] }],
+    });
+    if (canceled || !filePath) return false;
+    try {
+      await diagnostics.exportTo(filePath);
+      return true;
+    } catch (error) {
+      diagnostics.record("ipc.failed", { operation: "export", code: errorCode(error) });
+      throw new Error("Could not export diagnostics.");
+    }
+  });
+  const rendererEvents = new Set([
+    "renderer.exception", "renderer.rejection",
+    "local.video-started", "local.video-stopped", "local.video-interrupted",
+    "local.music-started", "local.music-stopped", "local.music-interrupted",
+  ]);
+  ipcMain.on("diagnostics:renderer", (event, kind, reason) => {
+    if (!rendererEvents.has(kind)) return;
+    try {
+      verify(event);
+      diagnostics.record(kind, { reason }, { interval: 1000 });
+    } catch {}
+  });
   if (process.platform === "win32") {
     ipcMain.handle("playback:update", (event, state) => {
       verify(event);
@@ -249,20 +485,30 @@ function installBridge() {
   ipcMain.handle("server:connect", async (event, value, name) => {
     if (verify(event).pathname !== "/connect")
       return { error: "Open the server setup screen first." };
-    if (switching || folderPending)
+    if (switching || folderPending || service?.handoverPending)
       return { error: "ZenStream is already connecting." };
     switching = true;
     try {
       const address = await resolveServerAddress(addressFile, value);
       if (verify(event).pathname !== "/connect")
         return { error: "The setup window was closed." };
-      await saveServerAddress(addressFile, address, name, upstream);
-      if (address.href === upstream?.href) {
+      const previousAddress = upstream;
+      if (address.href === previousAddress?.href) {
+        await saveServerAddress(addressFile, address, name, previousAddress);
         await service?.setOffline(false);
         await window.loadURL(gateway.origin + landingPage());
       } else {
-        store.set("offline:" + address.href, false);
-        await openWindow(address);
+        const offlineKey = "offline:" + address.href;
+        const wasOffline = store.get(offlineKey, false);
+        store.set(offlineKey, false);
+        try {
+          await openWindow(address, () =>
+            stageServerAddress(addressFile, address, name, previousAddress),
+          );
+        } catch (error) {
+          if (wasOffline) store.set(offlineKey, true);
+          throw error;
+        }
       }
       return {};
     } catch (error) {
@@ -277,9 +523,15 @@ async function launch() {
   let webOrigin = "http://127.0.0.1:1";
   const profileDirectory = app.getPath("userData");
   await mkdir(profileDirectory, { recursive: true });
+  diagnostics = new Diagnostics(profileDirectory, {
+    desktopVersion: app.getVersion(),
+    webVersion: require("../package.json").rendererBuild?.webVersion,
+  });
+  diagnostics.record("main.started");
   addressFile = join(profileDirectory, "server-address");
   appScaling = createAppScaling(join(profileDirectory, "app-scale"));
   store = new DownloadStore(join(profileDirectory, "offline"));
+  diagnostics.verbose = store.get("diagnostics-verbose", false) === true;
   const saved = await readServerAddress(addressFile);
   const developmentAddress = process.env.ZENSTREAM_ORCHESTRATOR_URL;
   const initial =
@@ -300,7 +552,7 @@ async function launch() {
     createGateway(
       () => upstream,
       () => webOrigin,
-      () => service?.offline === true,
+      () => service?.offline === true || service?.handoverPending === true,
       fallbackPort,
       () => activeWindowKey,
       development,
@@ -331,24 +583,15 @@ async function launch() {
     arch: process.arch,
     install:
       process.platform === "win32" && app.isPackaged
-        ? async (installer) => {
+        ? async (installer, envelope) => {
             if (service?.moving || switching || folderPending)
               throw new Error("Wait for storage or server changes to finish.");
-            await new Promise((resolve, reject) => {
-              const child = spawn(
-                installer,
-                ["--updated", "--force-run", "/S"],
-                {
-                  detached: true,
-                  stdio: "ignore",
-                  windowsHide: true,
-                },
-              );
-              child.once("error", reject);
-              child.once("spawn", () => {
-                child.unref();
-                resolve();
-              });
+            const roots = store.downloadRoots();
+            await prepareHandoff({
+              profile: profileDirectory, executable: process.execPath, installer, ...envelope,
+              roots, locale: app.getLocale(),
+              canQuit: () => !service?.moving && !switching && !folderPending &&
+                JSON.stringify(store.downloadRoots()) === JSON.stringify(roots),
             });
             app.quit();
           }
@@ -356,6 +599,12 @@ async function launch() {
   });
   installBridge();
   await openWindow(initial);
+  const updateBoot = process.argv.find((arg) => arg.startsWith("--zenstream-update-start="));
+  if (updateBoot) {
+    const build = await window.webContents.executeJavaScript("window.zenstreamDesktop?.build", true);
+    if (build?.desktopVersion !== app.getVersion()) throw new Error("The updated Desktop renderer could not be verified.");
+    await acknowledgeStartup(app, updateBoot.split("=")[1]);
+  }
   const { channel, startup, canInstall, status } = desktopUpdates.snapshot();
   if (canInstall) {
     if (startup && status !== "install-failed") void desktopUpdates.check();
@@ -372,19 +621,23 @@ function landingPage() {
 const TITLE_BAR_HEIGHT = 28;
 const TITLE_BAR_COLOR = "#111111";
 
-async function openWindow(address) {
+async function openWindow(address, stageSelection) {
   const previous = window;
+  const previousAddress = upstream;
+  const previousKey = activeWindowKey;
+  const previousService = service;
+  const previousTaskbar = taskbarPlayback;
+  const bounds = previous?.getNormalBounds();
   const partition = address
     ? "persist:zenstream-" +
       createHash("sha256").update(address.href).digest("hex")
     : "zenstream-setup";
-  const wasMaximized = previous?.isMaximized();
   const current = new BrowserWindow({
-    ...previous?.getBounds(),
+    width: 1320,
+    height: 880,
+    ...bounds,
     title: "ZenStream",
     ...(!windowIcon.isEmpty() && { icon: windowIcon }),
-    width: previous?.getBounds().width ?? 1320,
-    height: previous?.getBounds().height ?? 880,
     show: false,
     minWidth: 720,
     minHeight: 560,
@@ -418,12 +671,42 @@ async function openWindow(address) {
   });
   activeWindowKey = undefined;
   gateway.disconnect();
-  service?.stop();
   service = undefined;
-  background.playback(null);
-  background.transfers([]);
   window = current;
+  upstream = address;
+  const key = randomUUID();
+  activeWindowKey = key;
+  try {
+    await configureWindow(current, address, key);
+    await service?.probe();
+    await showWindow(
+      current,
+      previous,
+      gateway.origin + landingPage(),
+      stageSelection,
+    );
+  } catch (error) {
+    gateway.disconnect();
+    service?.stop();
+    if (!current.isDestroyed()) current.destroy();
+    window = previous?.isDestroyed() ? undefined : previous;
+    upstream = window ? previousAddress : undefined;
+    activeWindowKey = window ? previousKey : undefined;
+    service = window ? previousService : undefined;
+    taskbarPlayback = window ? previousTaskbar : undefined;
+    if (!window) previousService?.stop();
+    background.transfers(service?.snapshot().entries ?? []);
+    throw error;
+  }
+  previousService?.stop();
+  background.playback(null);
+  background.transfers(service?.snapshot().entries ?? []);
+  service?.start();
+}
+
+async function configureWindow(current, address, key) {
   current.on("close", (event) => {
+    if (current !== window) return;
     if (service?.moving && !background.preferences().background) {
       event.preventDefault();
       quitAfterMove = true;
@@ -431,17 +714,16 @@ async function openWindow(address) {
     }
     background.onClose(event);
   });
-  current.webContents.on("render-process-gone", () => {
+  current.webContents.on("render-process-gone", (_event, detail) => {
+    if (!quitting) diagnostics?.record("renderer.crashed", { reason: detail.reason });
     if (current === window) background.playback(null);
   });
   taskbarPlayback =
     process.platform === "win32" ? createTaskbarPlayback(current) : undefined;
-  previous?.destroy();
-  upstream = address;
-  const key = randomUUID();
-  activeWindowKey = key;
   const contentsId = current.webContents.id;
-  installPictureInPicture(current, gateway.origin);
+  installPictureInPicture(current, gateway.origin, (event, data) => {
+    diagnostics?.record(event, data, { interval: 1000 });
+  });
   appScaling.attach(current.webContents);
   const syncFullscreen = () => {
     current.webContents.send("window:fullscreen", current.isFullScreen());
@@ -463,6 +745,13 @@ async function openWindow(address) {
       event.preventDefault();
   });
   const browserSession = current.webContents.session;
+  handoverWindowId = undefined;
+  if (address) {
+    const openBackup = async (name) => electronSession.fromPartition(name);
+    await recoverCookies({ store, upstream: address.href, origin: gateway.origin, primary: browserSession, openBackup });
+    if (pendingAcknowledgement(store, address.href)) handoverWindowId = current.webContents.id;
+    void cleanupBackups({ store, upstream: address.href, primary: browserSession, openBackup }).catch(() => {});
+  }
   browserSession.webRequest.onBeforeSendHeaders(
     { urls: ["http://127.0.0.1/*", "ws://127.0.0.1/*"] },
     (details, done) => {
@@ -486,6 +775,7 @@ async function openWindow(address) {
   if (!mediaSessions.has(browserSession)) {
     browserSession.protocol.handle("zenstream-local", (request) =>
       service &&
+      window &&
       !window.isDestroyed() &&
       window.webContents.session === browserSession
         ? service.local(request)
@@ -499,6 +789,7 @@ async function openWindow(address) {
       origin: gateway.origin,
       cookies: browserSession.cookies,
       store,
+      diagnostics,
       onOffline: () => {
         if (window === current) gateway.disconnect();
       },
@@ -508,13 +799,12 @@ async function openWindow(address) {
           current.webContents.send("downloads:change", snapshot);
         }
       },
+      inventoryUnavailable: (_error, detail) => {
+        if (!current.isDestroyed() && window === current)
+          current.webContents.send("downloads:inventory-error", detail);
+      },
     });
-    await service.probe();
-    service.start();
   }
-  await current.loadURL(gateway.origin + landingPage());
-  if (wasMaximized) current.maximize();
-  current.show();
 }
 
 if (process.env.ZENSTREAM_DESKTOP_USER_DATA)
@@ -530,17 +820,37 @@ else {
   });
   app
     .whenReady()
-    .then(launch)
+    .then(async () => {
+      if (process.platform === "win32" && app.isPackaged && await resumeOnLaunch(app)) return;
+      await launch();
+    })
     .catch((error) => {
+      diagnostics?.record("main.start-failed", { code: errorCode(error) });
       dialog.showErrorBox("Could not start ZenStream", error.message);
       app.quit();
     });
 }
 app.on("window-all-closed", () => app.quit());
+process.on("uncaughtExceptionMonitor", (error) => diagnostics?.crash(error));
+app.on("child-process-gone", (_event, detail) => {
+  if (!quitting) diagnostics?.record("child.exited", { reason: detail.reason }, { interval: 1000 });
+});
 app.on("before-quit", (event) => {
   if (service?.moving) {
     event.preventDefault();
     quitAfterMove = true;
+    return;
+  }
+  if (diagnostics && !diagnosticsDrained) {
+    event.preventDefault();
+    if (!quitting) {
+      quitting = true;
+      diagnostics.record("main.quitting");
+      void Promise.race([diagnostics.queue, wait(250)]).finally(() => {
+        diagnosticsDrained = true;
+        app.quit();
+      });
+    }
     return;
   }
   background?.dispose();

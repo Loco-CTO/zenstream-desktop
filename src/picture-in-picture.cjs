@@ -1,27 +1,7 @@
 const { screen } = require("electron");
+const { keepWindowsPictureInPictureTopmost } = require("./windows-pip-topmost.cjs");
 
-const WM_WINDOWPOSCHANGED = 0x0047;
-
-function keepWindowsPictureInPictureTopmost(popup) {
-  let restore;
-
-  popup.hookWindowMessage(WM_WINDOWPOSCHANGED, () => {
-    if (restore || popup.isAlwaysOnTop() || !popup.isVisible()) return;
-
-    // Windows can clear the topmost flag when a capture overlay closes.
-    // Restore it after the native z-order change finishes.
-    restore = setImmediate(() => {
-      if (!popup.isDestroyed() && popup.isVisible() && !popup.isAlwaysOnTop()) {
-        popup.setAlwaysOnTop(true, "floating");
-      }
-      restore = undefined;
-    });
-  });
-
-  popup.once("closed", () => clearImmediate(restore));
-}
-
-function installPictureInPicture(owner, origin) {
+function installPictureInPicture(owner, origin, report = () => {}) {
   let floating;
   let dragOrigin;
   const close = () => floating?.close();
@@ -92,7 +72,7 @@ function installPictureInPicture(owner, origin) {
     if (process.platform === "linux") popup.show();
     else popup.showInactive();
     popup.setAlwaysOnTop(true, "floating");
-    if (process.platform === "win32") keepWindowsPictureInPictureTopmost(popup);
+    if (process.platform === "win32") keepWindowsPictureInPictureTopmost(popup, report);
   });
 
   contents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {

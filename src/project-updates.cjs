@@ -234,7 +234,10 @@ function projectUpdates({
       );
       await staged.verify();
       store.set(pendingInstallKey, release.version);
-      await install(staged.path);
+      await install(staged.path, {
+        ...verifiedEnvelope,
+        expected: { ...policy(), version: release.version },
+      });
       state = { status: "installing", available: release.version };
     } catch {
       store.set(pendingInstallKey, null);

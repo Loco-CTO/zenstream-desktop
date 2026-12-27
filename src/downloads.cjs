@@ -7,6 +7,8 @@ const { Readable, Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const { setTimeout: delay } = require("node:timers/promises");
 const { DownloadStore } = require("./store.cjs");
+const { DesktopAccountTransfer } = require("./account-transfer.cjs");
+const { errorCode } = require("./diagnostics.cjs");
 
 const qualities = ["original", "video-720p", "video-1080p"];
 const seriesCheckInterval = 5 * 60 * 1000;
@@ -15,6 +17,7 @@ const assetPending = ["queued", "preparing", "running"];
 const idPattern = /^[a-f0-9-]{36}$/i;
 const sessionCookie =
   /^(?:__Host-zenstream-session|zenstream-session(?:-[a-z0-9-]+)?)$/i;
+const refreshCookie = /^(?:__Host-)?zenstream-refresh(?:-[a-z0-9-]+)?$/i;
 
 function fileStamp(data) {
   return [data.dev, data.ino, data.size, data.mtimeNs, data.ctimeNs].join(":");
@@ -27,9 +30,10 @@ async function hashMedia(path, signal) {
 }
 
 class HttpError extends Error {
-  constructor(status) {
+  constructor(status, detail) {
     super("Orchestrator returned " + status);
     this.status = status;
+    this.detail = detail;
   }
 }
 
@@ -182,7 +186,9 @@ class DesktopDownloads {
     cookies,
     directory,
     store,
+    diagnostics,
     changed,
+    inventoryUnavailable = () => {},
     onOffline = () => {},
   }) {
     this.upstream = upstream;
@@ -190,9 +196,18 @@ class DesktopDownloads {
     this.cookies = cookies;
     this.store = store ?? new DownloadStore(directory);
     this.changed = changed;
+    this.inventoryUnavailable = inventoryUnavailable;
+    this.diagnostics = diagnostics;
     this.onOffline = onOffline;
     this.profileKey = "profile:" + upstream.href;
-    this.profile = this.store.get(this.profileKey, null);
+    this.cleanupKey = "logout-cleanup:" + upstream.href;
+    this.signInJournalKey = "auth-cookie-handover:" + upstream.href;
+    this.signInAcknowledgementKey = "auth-cookie-pending-ack:" + upstream.href;
+    this.cleanupRequired = this.store.get(this.cleanupKey, false) === true;
+    this.handoverPending = this.cleanupRequired || Boolean(this.store.get(this.signInJournalKey, null)) ||
+      Boolean(this.store.get(this.signInAcknowledgementKey, null));
+    this.handoverController = new AbortController();
+    this.profile = this.cleanupRequired ? null : this.store.get(this.profileKey, null);
     if (this.profile) {
       const { scope } = this.profile;
       const owner = this.store.get("scope-owner:" + scope, null);
@@ -214,8 +229,11 @@ class DesktopDownloads {
     this.probeFailures = 0;
     this.connected = false;
     this.authenticated = false;
+    this.authenticationChecks = 0;
     this.seriesController = new AbortController();
+    this.localStreams = new Set();
     this.nextSeriesCheck = 0;
+    this.accountTransfer = new DesktopAccountTransfer(this);
   }
 
   updateStorage({
@@ -223,6 +241,7 @@ class DesktopDownloads {
     autoDownload = this.preferences.autoDownload,
     ahead = this.preferences.ahead,
   }) {
+    if (this.handoverPending) throw new Error("Account handover is pending.");
     if (
       !Number.isSafeInteger(limitBytes) ||
       limitBytes < 0 ||
@@ -245,6 +264,9 @@ class DesktopDownloads {
   }
 
   async moveDownloads(folder) {
+    if (this.handoverPending) throw new Error("Account handover is pending.");
+    if (this.accountTransfer.hasStage())
+      throw new Error("Downloads are staged for an account transfer.");
     if (this.moving || this.stopped || !isAbsolute(folder))
       throw Error("Cannot move downloads");
     this.moving = true;
@@ -262,6 +284,7 @@ class DesktopDownloads {
   }
 
   setDownloadFolder(folder) {
+    if (this.handoverPending) throw new Error("Account handover is pending.");
     if (this.moving) throw Error("Moving downloads");
     if (!isAbsolute(folder) || !statSync(folder).isDirectory())
       throw new Error("Choose an existing download folder.");
@@ -291,18 +314,21 @@ class DesktopDownloads {
   }
 
   snapshot() {
+    const profile = this.handoverPending ? null : this.profile;
     return {
-      profile: this.profile?.username ?? null,
-      accountId: this.profile?.accountId,
-      pendingSync: this.profile
-        ? (this.store.get("sync:" + this.profile.scope, null)?.pending?.length ?? 0)
+      handoverPending: this.handoverPending,
+      profile: profile?.username ?? null,
+      accountId: profile?.accountId,
+      pendingSync: profile
+        ? (this.store.get("sync:" + profile.scope, null)?.pending?.length ?? 0)
         : 0,
       offline: this.offline,
       connected: this.connected,
       unavailable: this.probeFailures >= 2,
       serverAvailable: this.serverAvailable === true,
       reconnectIssue: this.reconnectIssue ?? null,
-      authenticated: this.authenticated,
+      authenticated: this.handoverPending ? false : this.authenticated,
+      authenticationPending: this.handoverPending ? undefined : this.authenticationPending,
       quality: this.quality,
       storage: {
         moving: !!this.moving,
@@ -314,15 +340,15 @@ class DesktopDownloads {
             : this.preferences.folder,
         ),
       },
-      followedSeries: this.profile
-        ? this.seriesFollows(this.profile.scope).map(({ id, title }) => ({
+      followedSeries: profile
+        ? this.seriesFollows(profile.scope).map(({ id, title }) => ({
             id,
             title,
           }))
         : [],
-      lists: this.profile ? this.store.get("lists:" + this.profile.scope, null) : null,
+      lists: profile ? this.store.get("lists:" + profile.scope, null) : null,
       entries: this.store
-        .list(this.profile?.scope)
+        .list(profile?.scope)
         .map(({ root, files, assetId, selectionId, verifiedStamp, ...entry }) => ({
           ...entry,
           bytesPerSecond:
@@ -350,12 +376,52 @@ class DesktopDownloads {
   }
 
   emit() {
-    this.changed(this.snapshot());
+    let snapshot;
+    try {
+      snapshot = this.snapshot();
+    } catch (error) {
+      this.diagnostics?.record("inventory.read-failed", { code: errorCode(error) }, { interval: 1000 });
+      this.inventoryUnavailable(error, {
+        preserve: !this.handoverPending && this.publishedScope !== undefined && this.profile?.scope === this.publishedScope,
+      });
+      return;
+    }
+    this.publishedScope = this.handoverPending ? null : this.profile?.scope ?? null;
+    if (this.diagnostics) {
+      const scope = this.profile?.scope;
+      if (scope !== this.loggedScope) {
+        this.loggedScope = scope;
+        this.scopeTrace = scope ? randomUUID() : undefined;
+        this.diagnostics.record("profile.changed", { scope: this.scopeTrace });
+      }
+      const count = snapshot.entries.length;
+      const saved = snapshot.entries.filter(({ status }) => status === "saved").length;
+      const state = snapshot.offline ? "offline"
+        : !snapshot.connected ? "unavailable"
+        : snapshot.authenticationPending ? "authentication-pending" : "online";
+      if (state !== this.loggedConnection) {
+        this.loggedConnection = state;
+        this.diagnostics.record("connectivity.changed", { state, scope: this.scopeTrace });
+      }
+      if (count !== this.loggedCount || saved !== this.loggedSaved) {
+        this.diagnostics.record("inventory.changed", {
+          before: this.loggedCount ?? 0, after: count,
+          savedBefore: this.loggedSaved ?? 0, savedAfter: saved, scope: this.scopeTrace,
+        });
+        this.loggedCount = count;
+        this.loggedSaved = saved;
+      } else {
+        this.diagnostics.record("inventory.changed", {
+          before: count, after: count, savedBefore: saved, savedAfter: saved, scope: this.scopeTrace,
+        }, { verbose: true, interval: 8000 });
+      }
+    }
+    this.changed(snapshot);
   }
 
   start() {
     this.timer = setInterval(() => {
-      if (!this.offline) void this.probe();
+      if (this.cleanupRequired || !this.offline) void this.probe();
       else if (Date.now() >= (this.nextAvailability ?? 0)) {
         this.nextAvailability = Date.now() + 60000;
         void this.checkAvailability();
@@ -367,10 +433,122 @@ class DesktopDownloads {
   stop() {
     this.stopped = true;
     clearInterval(this.timer);
+    this.handoverController.abort();
     this.stopActive();
+    this.stopLocalStreams();
+  }
+
+  beginSignInHandover() {
+    if (this.handoverPending || this.cleanupRequired || this.moving || this.stopped)
+      throw new Error("Account handover is unavailable.");
+    this.handoverPending = true;
+    this.handoverController.abort();
+    this.stopActive();
+    this.stopLocalStreams();
+    this.emit();
+  }
+
+  synchronizeSignInHandover() {
+    if (!this.handoverPending || this.cleanupRequired || this.stopped)
+      throw new Error("Account handover is unavailable.");
+    this.profile = this.store.get(this.profileKey, null);
+    this.offline = Boolean(this.profile) && this.store.get(this.modeKey, false);
+    this.authenticated = false;
+    this.connected = false;
+    this.authenticationPending = undefined;
+    this.handoverController = new AbortController();
+  }
+
+  finishSignInHandover() {
+    if (!this.handoverPending || this.cleanupRequired || this.stopped)
+      throw new Error("Account handover is unavailable.");
+    if (this.store.get(this.signInJournalKey, null) || this.store.get(this.signInAcknowledgementKey, null))
+      throw new Error("Account handover acknowledgement is pending.");
+    if (JSON.stringify(this.profile) !== JSON.stringify(this.store.get(this.profileKey, null)))
+      throw new Error("Account state changed during handover.");
+    this.handoverPending = false;
+    this.emit();
+    if (!this.offline) void this.probe();
+  }
+
+  // The native coordinator supplies the approved device-local plan. The
+  // server receipt confirms commitment but carries no device-local decisions.
+  async recoverAccountTransfer(plan) {
+    const { id, upstream, serverId, sourceAccountId, destinationAccountId,
+      sourceCursor, downloads } = plan;
+    if (!idPattern.test(id ?? "") || upstream !== this.upstream.href ||
+        typeof serverId !== "string" || !serverId ||
+        typeof sourceAccountId !== "string" || !sourceAccountId ||
+        typeof destinationAccountId !== "string" || !destinationAccountId ||
+        sourceAccountId === destinationAccountId || !Array.isArray(downloads) ||
+        (sourceCursor !== null && (typeof sourceCursor?.deviceId !== "string" ||
+          !sourceCursor.deviceId || !Number.isSafeInteger(sourceCursor.sequence) ||
+          sourceCursor.sequence < 0)))
+      throw new Error("Invalid account transfer plan.");
+
+    const seen = new Set();
+    const approved = downloads.map(({ itemId, sourceId, destinationId, choice }) => {
+      if (typeof itemId !== "string" || !itemId || seen.has(itemId) ||
+          !idPattern.test(sourceId ?? "") ||
+          (destinationId === null
+            ? choice !== "move"
+            : !idPattern.test(destinationId ?? "") || sourceId === destinationId ||
+              !["keep-source", "keep-destination"].includes(choice)))
+        throw new Error("Invalid download transfer decision.");
+      seen.add(itemId);
+      return { itemId, sourceId, destinationId, choice };
+    }).sort((a, b) => a.itemId < b.itemId ? -1 : a.itemId > b.itemId ? 1 : 0);
+    const cursor = sourceCursor && { deviceId: sourceCursor.deviceId, sequence: sourceCursor.sequence };
+    const scopeFor = (accountId) => {
+      const scoped = JSON.stringify([serverId, accountId, upstream]);
+      const legacy = JSON.stringify([serverId, accountId]);
+      if (this.store.get("scope-owner:" + legacy, null) !== upstream) return scoped;
+      if (this.store.list(scoped).length || this.store.get("sync:" + scoped, null))
+        throw new Error("Multiple local download scopes require review.");
+      return legacy;
+    };
+    const profile = this.profile;
+    const verifyDestination = () => {
+      if (this.stopped || this.handoverPending || this.offline || !this.authenticated ||
+          this.moving || !profile || this.profile !== profile || profile.serverId !== serverId ||
+          profile.accountId !== destinationAccountId || profile.scope !== scopeFor(destinationAccountId))
+        throw new Error("Sign in to the destination account on the reviewed server.");
+    };
+    verifyDestination();
+    const signal = AbortSignal.timeout(5000);
+    const capabilities = await this.json("/api/offline/capabilities", signal);
+    const { user } = await this.json("/api/auth/me", signal);
+    if (!capabilities.enabled || capabilities.serverInstanceId !== serverId || user?.id !== destinationAccountId)
+      throw new Error("The destination account or server could not be verified.");
+
+    const receipt = await this.json(
+      "/api/account/consolidation-preparations/" + encodeURIComponent(id) + "/receipt",
+      signal,
+    );
+    signal.throwIfAborted();
+    verifyDestination();
+    if (receipt?.version !== 1 || receipt.operationId !== id || receipt.serverInstanceId !== serverId ||
+        receipt.destinationAccountId !== destinationAccountId || receipt.state !== "committed" ||
+        typeof receipt.committedAt !== "string" || !Number.isFinite(Date.parse(receipt.committedAt)) ||
+        !receipt.transferred || typeof receipt.transferred !== "object" || Array.isArray(receipt.transferred) ||
+        Object.values(receipt.transferred).some((count) => !Number.isSafeInteger(count) || count < 0))
+      throw new Error("The committed account transfer could not be verified.");
+
+    const source = scopeFor(sourceAccountId);
+    if ([this.running, this.preparing].some((job) => job?.scope === source || job?.scope === profile.scope))
+      throw new Error("Wait for active downloads before applying the account transfer.");
+    const result = this.store.applyAccountTransfer(id, source, profile.scope, cursor, approved);
+    if (!result.replayed) {
+      this.stopLocalStreams();
+      this.listRequest?.controller.abort();
+      this.emit();
+    }
+    return result;
   }
 
   async fetch(resource, options = {}) {
+    if (this.handoverPending) throw new Error("Account handover is pending.");
+    const handoverSignal = this.handoverController.signal;
     if (this.offline && !(options.signal === this.reconnectSignal && this.reconnectSignal &&
         ["/api/auth/me", "/api/offline/capabilities"].includes(resource) && options.method === "GET"))
       throw new Error("ZenStream is offline.");
@@ -389,22 +567,31 @@ class DesktopDownloads {
     const values = await this.cookies.get({
       url: this.origin + relative.pathname,
     });
+    handoverSignal.throwIfAborted();
+    if (this.handoverPending) throw new Error("Account handover is pending.");
     const headers = new Headers(options.headers);
     headers.set(
       "Cookie",
       values
-        .filter(({ name }) => sessionCookie.test(name))
+        .filter(({ name }) => sessionCookie.test(name) ||
+          (relative.pathname === "/api/auth/me" && refreshCookie.test(name)))
         .map(({ name, value }) => name + "=" + value)
         .join("; "),
     );
     const response = await fetch(url, {
       ...options,
       headers,
+      signal: options.signal ? AbortSignal.any([options.signal, handoverSignal]) : handoverSignal,
       redirect: "error",
     });
     if (!response.ok) {
-      await response.body?.cancel();
-      throw new HttpError(response.status);
+      let detail;
+      if (relative.pathname === "/api/auth/me" && response.status === 401) {
+        detail = (await response.json().catch(() => null))?.detail;
+      } else {
+        await response.body?.cancel();
+      }
+      throw new HttpError(response.status, detail);
     }
     return response;
   }
@@ -528,7 +715,7 @@ class DesktopDownloads {
   async checkAvailability() {
     // No cookies, redirects or account data during deliberate offline use.
     const profile = this.profile;
-    if (!profile || !this.offline || this.stopped) return;
+    if (!profile || !this.offline || this.stopped || this.handoverPending) return;
     const url = new URL(this.upstream.origin);
     url.pathname = this.upstream.pathname.replace(/\/$/, "") + "/api/auth/me";
     let available = false;
@@ -544,7 +731,12 @@ class DesktopDownloads {
   }
 
   async probe(reconnect = false) {
-    if (this.stopped || (this.offline && !reconnect) || this.probeController) return;
+    if (this.stopped) return;
+    if (this.cleanupRequired) {
+      try { await this.lock(); } catch { /* Keep the account locked and retry later. */ }
+      return;
+    }
+    if (this.handoverPending || (this.offline && !reconnect) || this.probeController) return;
     const controller = new AbortController();
     this.probeController = controller;
     const signal = AbortSignal.any([
@@ -557,27 +749,19 @@ class DesktopDownloads {
       signal.throwIfAborted();
       if (reconnect && (!user?.id || user.id !== JSON.parse(this.profile.scope)[1])) {
         this.reconnectIssue = "authentication";
+        if (user?.id) this.invalidateReconnect();
         return;
       }
       const reconnecting = !this.connected || !this.authenticated;
       if (!user?.id) {
         this.connected = true;
-        this.stopActive();
-        this.profile = null;
-        this.store.set(this.profileKey, null);
-        this.authenticated = false;
-        this.resetSeriesChecks();
+        this.clearProfile();
         return;
       }
       // Identity changes take effect even if capability discovery fails.
       const previous = this.profile && JSON.parse(this.profile.scope);
       if (previous && previous[1] !== user.id) {
-        this.running?.controller.abort();
-        this.preparing?.controller.abort();
-        this.syncController?.abort();
-        this.profile = null;
-        this.store.set(this.profileKey, null);
-        this.authenticated = false;
+        this.clearProfile(false);
         this.emit();
       }
       const info = await this.json("/api/offline/capabilities", signal);
@@ -585,6 +769,8 @@ class DesktopDownloads {
       if (reconnect) {
         if (!info.enabled || !info.serverInstanceId || info.serverInstanceId !== this.profile?.serverId) {
           this.reconnectIssue = "identity";
+          if (info.serverInstanceId && info.serverInstanceId !== this.profile?.serverId)
+            this.invalidateReconnect();
           return;
         }
         this.store.set(this.modeKey, false);
@@ -595,10 +781,7 @@ class DesktopDownloads {
       this.connected = true;
       this.probeFailures = 0;
       if (this.profile && info.serverInstanceId && info.serverInstanceId !== this.profile.serverId) {
-        this.stopActive();
-        this.profile = null;
-        this.store.set(this.profileKey, null);
-        this.authenticated = false;
+        this.clearProfile(false);
       }
       if (!info.enabled || !info.serverInstanceId) {
         this.authenticated = false;
@@ -617,6 +800,7 @@ class DesktopDownloads {
       if (this.profile?.scope !== scope) {
         this.running?.controller.abort();
         this.preparing?.controller.abort();
+        this.stopLocalStreams();
         this.resetSeriesChecks();
         this.pruneEmptySeriesFollows(scope);
       } else if (reconnecting) {
@@ -629,26 +813,41 @@ class DesktopDownloads {
         serverId: info.serverInstanceId,
       };
       this.supported = info.profiles ?? [];
+      this.desktopSyncContinuity = info.desktopSyncContinuity === true;
       this.clockOffset = Number.isFinite(Date.parse(info.serverTime))
         ? Date.parse(info.serverTime) - Date.now()
         : null;
       this.authenticated = true;
+      this.authenticationPending = undefined;
       this.store.set(this.profileKey, this.profile);
+      void this.accountTransfer.recover().catch(() => {});
       void this.refreshLists(reconnecting);
       void this.sync();
       void this.refreshSeries();
     } catch (error) {
       if (controller.signal.aborted) return;
-      if (reconnect && this.offline) {
-        this.reconnectIssue = error instanceof HttpError && [401, 403].includes(error.status)
-          ? "authentication" : "unavailable";
+      this.diagnostics?.record("inventory.probe-failed", {
+        status: error instanceof HttpError ? error.status : undefined,
+        code: errorCode(error),
+        scope: this.scopeTrace,
+      }, { interval: 4000 });
+      const authRejected = error instanceof HttpError && [401, 403].includes(error.status);
+      const detail = authRejected ? error.detail : undefined;
+      if (this.profile && detail?.code === "SESSION_REVOKED" &&
+          detail.accountId === this.profile.accountId &&
+          detail.serverInstanceId === this.profile.serverId) {
+        this.invalidateReconnect();
+        this.connected = true;
         return;
       }
-      // A lost session must not turn into an offline grant for the old account.
-      if (error instanceof HttpError && [401, 403].includes(error.status)) {
+      if (reconnect && this.offline) {
+        this.reconnectIssue = authRejected ? "authentication" : "unavailable";
+        return;
+      }
+      if (authRejected) {
         this.stopActive();
-        this.profile = null;
-        this.store.set(this.profileKey, null);
+        if (this.profile && error.status === 401)
+          this.authenticationPending ??= ++this.authenticationChecks;
         this.connected = true;
       } else if (!this.profile) {
         this.connected = error instanceof HttpError;
@@ -668,9 +867,10 @@ class DesktopDownloads {
   }
 
   async enqueue(selection) {
+    if (this.handoverPending) throw new Error("Account handover is pending.");
     const items = Array.isArray(selection) ? selection : [selection];
     if (!this.authenticated) await this.probe();
-    if (this.stopped || !this.profile || !this.authenticated || this.offline)
+    if (this.stopped || this.handoverPending || !this.profile || !this.authenticated || this.offline)
       throw new Error("Connect and sign in to start a download.");
 
     const scope = this.profile.scope;
@@ -682,6 +882,8 @@ class DesktopDownloads {
   }
 
   queueEntries(scope, items) {
+    if (this.accountTransfer.stagedScope(scope))
+      throw new Error("Downloads are staged for an account transfer.");
     const known = new Set(this.store.list(scope).map((entry) => entry.itemId));
     const entries = [];
     for (const item of items) {
@@ -800,6 +1002,7 @@ class DesktopDownloads {
 
   saveSeriesEpisodes(scope, follow, episodes, isNew, signal) {
     signal.throwIfAborted();
+    if (this.accountTransfer.stagedScope(scope)) return;
     if (
       this.stopped ||
       this.offline ||
@@ -852,6 +1055,7 @@ class DesktopDownloads {
   }
 
   async followSeries(id, enabled) {
+    if (this.handoverPending) throw new Error("Account handover is pending.");
     if (
       typeof id !== "string" ||
       !id ||
@@ -861,8 +1065,10 @@ class DesktopDownloads {
       throw new Error("Invalid series.");
     if (enabled && !this.authenticated) await this.probe();
     const scope = this.profile?.scope;
-    if (this.stopped || !scope)
+    if (this.stopped || this.handoverPending || !scope)
       throw new Error("Sign in to manage series downloads.");
+    if (this.accountTransfer.stagedScope(scope))
+      throw new Error("Downloads are staged for an account transfer.");
 
     const follows = this.seriesFollows(scope);
     if (!enabled) {
@@ -903,6 +1109,7 @@ class DesktopDownloads {
       !this.preferences.autoDownload ||
       this.refreshingSeries ||
       this.stopped ||
+      this.handoverPending ||
       this.offline ||
       !this.authenticated ||
       !this.profile ||
@@ -910,6 +1117,7 @@ class DesktopDownloads {
     )
       return;
     const scope = this.profile.scope;
+    if (this.accountTransfer.stagedScope(scope)) return;
     const follows = this.seriesFollows(scope);
     if (!follows.length) return;
 
@@ -932,8 +1140,11 @@ class DesktopDownloads {
   }
 
   async action(id, action) {
+    if (this.handoverPending) throw new Error("Account handover is pending.");
     if (this.moving && action === "remove") throw Error("Moving downloads");
     const scope = this.profile?.scope;
+    if (this.accountTransfer.stagedScope(scope))
+      throw new Error("Downloads are staged for an account transfer.");
     const entry = scope && this.store.find(scope, id);
     if (!entry) return;
     if (action === "pause" && active.includes(entry.status)) {
@@ -996,6 +1207,7 @@ class DesktopDownloads {
   }
 
   updateQuality(quality) {
+    if (this.handoverPending) throw new Error("Account handover is pending.");
     if (!qualities.includes(quality)) return;
     this.quality = quality;
     this.store.set("quality", quality);
@@ -1004,8 +1216,10 @@ class DesktopDownloads {
 
   async setOffline(enabled) {
     if (enabled !== true) return this.probe(this.offline);
+    if (this.handoverPending) throw new Error("Account handover is pending.");
     if (!this.profile || this.offline) return;
     this.offline = true;
+    this.authenticationPending = undefined;
     this.authenticated = false;
     this.connected = false;
     this.serverAvailable = false;
@@ -1016,11 +1230,77 @@ class DesktopDownloads {
     this.emit();
   }
 
-  async lock() {
-    this.stopActive();
+  invalidateReconnect() {
+    this.clearProfile(false);
+    this.offline = false;
+    this.store.set(this.modeKey, false);
+  }
+
+  clearProfile(abortProbe = true, persist = true) {
+    this.stopActive(abortProbe);
+    this.stopLocalStreams();
     this.profile = null;
+    this.authenticationPending = undefined;
     this.authenticated = false;
-    this.store.set(this.profileKey, null);
+    if (persist) {
+      try {
+        this.store.set(this.profileKey, null);
+      } catch (error) {
+        // Lock this process immediately. A separate cleanup marker preserves
+        // the lock across restart when the profile write alone has failed.
+        this.cleanupRequired = true;
+        this.handoverPending = true;
+        try { this.store.set(this.cleanupKey, true); } catch { /* Storage may be entirely unavailable. */ }
+        this.inventoryUnavailable(error, { preserve: false });
+        throw error;
+      }
+    }
+  }
+
+  expireAuthentication(accountId) {
+    if (!this.authenticationPending || this.profile?.accountId !== accountId)
+      return;
+    // Renderer refresh failure requires sign-in. Only a fresh server identity
+    // probe can confirm revocation of the scoped offline authorization.
+    void this.probe();
+  }
+
+  prepareLogout() {
+    if (this.store.get(this.signInJournalKey, null) || this.store.get(this.signInAcknowledgementKey, null))
+      throw new Error("Account handover must be recovered before logout.");
+    this.handoverPending = true;
+    try {
+      // Commit before ending the active scope: a rejected explicit handover
+      // leaves the existing account and local playback available.
+      this.store.transaction(() => {
+        this.store.set(this.profileKey, null);
+        this.store.set(this.cleanupKey, true);
+      });
+    } catch (error) {
+      this.handoverPending = this.cleanupRequired === true;
+      throw error;
+    }
+    this.handoverController.abort();
+    this.clearProfile(true, false);
+    this.emit();
+  }
+
+  async lock() {
+    if (this.lockInFlight) return this.lockInFlight;
+    const operation = this.finishLock();
+    this.lockInFlight = operation;
+    try {
+      return await operation;
+    } finally {
+      if (this.lockInFlight === operation) this.lockInFlight = undefined;
+    }
+  }
+
+  async finishLock() {
+    this.prepareLogout();
+    // Until every cookie and persisted mode is cleared, never probe or restore
+    // the old account. Periodic probes retry cleanup rather than authenticate.
+    this.cleanupRequired = true;
     const all = await this.cookies.get({ url: this.origin + "/" });
     const refresh = await this.cookies.get({
       url: this.origin + "/api/auth/refresh",
@@ -1028,35 +1308,56 @@ class DesktopDownloads {
     for (const cookie of [...all, ...refresh]) {
       if (
         sessionCookie.test(cookie.name) ||
-        /^(?:__Host-)?zenstream-refresh(?:-|$)/.test(cookie.name) ||
+        refreshCookie.test(cookie.name) ||
         ["userId", "username", "token"].includes(cookie.name)
       ) {
-        await this.cookies.remove?.(
+        if (typeof this.cookies.remove !== "function")
+          throw new Error("Authentication cookies could not be cleared.");
+        await this.cookies.remove(
           this.origin + (cookie.path || "/"),
           cookie.name,
         );
       }
     }
+    const remaining = [
+      ...await this.cookies.get({ url: this.origin + "/" }),
+      ...await this.cookies.get({ url: this.origin + "/api/auth/refresh" }),
+    ];
+    if (remaining.some(({ name }) => sessionCookie.test(name) || refreshCookie.test(name) || ["userId", "username", "token"].includes(name)))
+      throw new Error("Authentication cookies could not be cleared.");
+    if (typeof this.cookies.flushStore !== "function")
+      throw new Error("Authentication cookie storage cannot be flushed.");
+    await this.cookies.flushStore();
     this.offline = false;
     this.store.set(this.modeKey, false);
+    this.store.set(this.cleanupKey, false);
+    this.cleanupRequired = false;
+    this.handoverController = new AbortController();
+    this.handoverPending = false;
     this.emit();
   }
 
-  stopActive() {
+  stopActive(abortProbe = true) {
     this.listRequest?.controller.abort();
     this.running?.controller.abort();
     this.preparing?.controller.abort();
-    this.probeController?.abort();
+    if (abortProbe) this.probeController?.abort();
     this.syncController?.abort();
     this.resetSeriesChecks();
   }
 
+  stopLocalStreams() {
+    for (const stream of this.localStreams) stream.destroy();
+    this.localStreams.clear();
+  }
+
   pump() {
-    if (this.moving) return;
+    if (this.moving || this.handoverPending) return;
     if (this.stopped || this.offline || !this.authenticated || !this.profile)
       return;
 
     const scope = this.profile.scope;
+    if (this.accountTransfer.stagedScope(scope)) return;
     const entry = this.store
       .list(scope)
       .reverse()
@@ -1513,7 +1814,9 @@ class DesktopDownloads {
   }
 
   checkpoint(id, position, duration, complete) {
+    if (this.handoverPending) throw new Error("Account handover is pending.");
     const scope = this.profile?.scope;
+    if (this.accountTransfer.stagedScope(scope)) return;
     const entry = scope && this.store.find(scope, id);
     if (
       entry?.status !== "saved" ||
@@ -1545,11 +1848,11 @@ class DesktopDownloads {
       positionSeconds: Math.min(position, duration),
       durationSeconds: duration,
     };
-    const current = this.store.get("sync:" + scope, {
-      deviceId: randomUUID(),
+    const current = this.store.get("sync:" + scope, null) ?? {
+      deviceId: this.store.installationDeviceId(this.upstream.href),
       sequence: 0,
       pending: [],
-    });
+    };
     const draft = {
       targetId: entry.itemId,
       kind: complete ? "complete" : "checkpoint",
@@ -1584,18 +1887,20 @@ class DesktopDownloads {
     if (
       this.stopped ||
       this.syncController ||
+      this.handoverPending ||
       this.offline ||
       !this.authenticated ||
       !this.profile
     )
       return;
     const { scope, serverId } = this.profile;
+    if (this.accountTransfer.stagedScope(scope)) return;
     const key = "sync:" + scope;
-    const state = this.store.get(key, {
-      deviceId: randomUUID(),
+    const state = this.store.get(key, null) ?? {
+      deviceId: this.store.installationDeviceId(this.upstream.href),
       sequence: 0,
       pending: [],
-    });
+    };
     const controller = new AbortController();
     this.syncController = controller;
     try {
@@ -1616,18 +1921,88 @@ class DesktopDownloads {
         deviceId: state.deviceId,
         operations,
       });
-      this.store.set("epochs:" + scope, {
-        historyEpoch: result.historyEpoch,
-        privacyEpoch: result.privacyEpoch,
-      });
-      const acknowledged = new Set(
-        (result.acknowledgements ?? []).map((x) => x.id),
-      );
+      // Never advance epochs or discard queued work on a partial or mismatched
+      // response. Assigned operation IDs are retained for idempotent retry.
+      const terminal = new Set([
+        "applied", "superseded", "duplicate", "privacy_blocked", "rejected",
+      ]);
+      if (
+        !result ||
+        !Number.isSafeInteger(result.historyEpoch) ||
+        result.historyEpoch < 0 ||
+        !Number.isSafeInteger(result.privacyEpoch) ||
+        result.privacyEpoch < 0 ||
+        !Array.isArray(result.acknowledgements) ||
+        result.acknowledgements.length !== operations.length
+      ) throw new Error("Invalid account sync response.");
+      const expected = new Map(operations.map((operation) => [operation.id, operation]));
+      if (
+        expected.size !== operations.length ||
+        operations.some((operation) =>
+          typeof operation.id !== "string" || !operation.id ||
+          !Number.isSafeInteger(operation.sequence) || operation.sequence < 1 ||
+          typeof operation.targetId !== "string" || !operation.targetId
+        ) ||
+        new Set(operations.map((operation) => operation.sequence)).size !== operations.length
+      ) throw new Error("Invalid account sync batch.");
+      const acknowledged = new Set();
+      let newestAcknowledgement;
+      for (const acknowledgement of result.acknowledgements) {
+        const operation = acknowledgement && expected.get(acknowledgement.id);
+        if (
+          !operation ||
+          acknowledged.has(acknowledgement.id) ||
+          acknowledgement.sequence !== operation.sequence ||
+          acknowledgement.targetId !== operation.targetId ||
+          !terminal.has(acknowledgement.outcome)
+        ) throw new Error("Invalid account sync acknowledgement.");
+        acknowledged.add(acknowledgement.id);
+        if (!newestAcknowledgement || acknowledgement.sequence > newestAcknowledgement.sequence)
+          newestAcknowledgement = acknowledgement;
+      }
       const latest = this.store.get(key, state);
+      if (latest.deviceId !== state.deviceId) return;
       latest.pending = latest.pending.filter((x) => !acknowledged.has(x.id));
-      this.store.set(key, latest);
+      if (newestAcknowledgement) {
+        const { sequence, id, continuityProof } = newestAcknowledgement;
+        if (typeof continuityProof === "string" && /^[a-f0-9]{64}$/.test(continuityProof))
+          latest.continuity = { sequence, operationId: id, continuityProof };
+        else delete latest.continuity;
+      }
+      this.store.transaction(() => {
+        this.store.set("epochs:" + scope, {
+          historyEpoch: result.historyEpoch,
+          privacyEpoch: result.privacyEpoch,
+        });
+        this.store.set(key, latest);
+      });
       if (acknowledged.size && !this.stopped && this.profile?.scope === scope)
         this.emit();
+      if (this.desktopSyncContinuity && this.authenticated && this.profile?.scope === scope &&
+          !this.handoverPending && !this.offline && latest.pending.length === 0 &&
+          latest.continuity?.sequence === latest.sequence &&
+          latest.deviceId !== this.store.installationDeviceId(this.upstream.href) &&
+          this.boundTransferScope !== scope) {
+        signal.throwIfAborted();
+        const response = await this.fetch("/api/account/consolidation-device-binding", {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            Origin: this.upstream.origin,
+          },
+          signal,
+          body: JSON.stringify({
+            serverInstanceId: serverId,
+            syncDeviceId: latest.deviceId,
+            ...latest.continuity,
+          }),
+        });
+        const binding = await response.json();
+        if (binding?.version === 1 && binding.bound === true &&
+            binding.serverInstanceId === serverId && binding.syncDeviceId === latest.deviceId)
+          this.boundTransferScope = scope;
+      }
     } catch {
       // Preserve assigned operation identities for idempotent retries.
     } finally {
@@ -1636,6 +2011,23 @@ class DesktopDownloads {
   }
 
   async local(request) {
+    try {
+      const response = await this.localResponse(request);
+      if (!response.ok)
+        this.diagnostics?.record("local.protocol-failed", {
+          status: response.status, scope: this.scopeTrace,
+        }, { interval: 1000 });
+      return response;
+    } catch (error) {
+      this.diagnostics?.record("local.filesystem-failed", {
+        code: errorCode(error), scope: this.scopeTrace,
+      }, { interval: 1000 });
+      return new Response(null, { status: 503 });
+    }
+  }
+
+  async localResponse(request) {
+    if (this.handoverPending) return new Response(null, { status: 404 });
     const url = new URL(request.url);
     const [id, file, extra] = url.pathname.slice(1).split("/");
     if (
@@ -1660,14 +2052,26 @@ class DesktopDownloads {
       return new Response(null, { status: 404 });
     const target = join(this.store.folder(id, entry.root), file);
     const scope = this.profile?.scope;
-    const data = await stat(target, { bigint: true }).catch(() => null);
+    let data;
+    try {
+      data = await stat(target, { bigint: true });
+    } catch (error) {
+      // A busy, unavailable or unreadable filesystem is different from a
+      // missing file. Keep the saved inventory and let the stream retry.
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") {
+        this.diagnostics?.record("local.filesystem-failed", {
+          code: errorCode(error), scope: this.scopeTrace,
+        }, { interval: 1000 });
+        return new Response(null, { status: 503 });
+      }
+    }
     const size = data ? Number(data.size) : 0;
     if (
       this.profile?.scope === scope &&
       this.store.find(scope, id)?.root !== entry.root
     )
-      return this.local(request);
-    if (this.profile?.scope !== scope || this.stopped)
+      return this.localResponse(request);
+    if (this.handoverPending || this.profile?.scope !== scope || this.stopped)
       return new Response(null, { status: 404 });
     const isMedia = file === "media";
     let damaged = isMedia && size !== entry.total;
@@ -1680,6 +2084,7 @@ class DesktopDownloads {
         if (
           verification === null ||
           this.stopped ||
+          this.handoverPending ||
           this.profile?.scope !== scope ||
           current?.status !== "saved" ||
           current.root !== entry.root ||
@@ -1735,13 +2140,18 @@ class DesktopDownloads {
     if (range.status === 206)
       headers["Content-Range"] =
         "bytes " + range.start + "-" + range.end + "/" + size;
-    const stream =
-      request.method === "HEAD"
-        ? null
-        : Readable.toWeb(
-            createReadStream(target, { start: range.start, end: range.end }),
-          );
-    return new Response(stream, { headers, status: range.status });
+    if (request.method === "HEAD")
+      return new Response(null, { headers, status: range.status });
+    const stream = createReadStream(target, { start: range.start, end: range.end });
+    this.localStreams.add(stream);
+    stream.once("close", () => this.localStreams.delete(stream));
+    stream.on("error", (error) => {
+      if (error.name !== "AbortError")
+        this.diagnostics?.record("local.filesystem-failed", {
+          code: errorCode(error), scope: this.scopeTrace,
+        }, { interval: 1000 });
+    });
+    return new Response(Readable.toWeb(stream), { headers, status: range.status });
   }
 
   async verifySavedMedia(target, stamp, digest) {
