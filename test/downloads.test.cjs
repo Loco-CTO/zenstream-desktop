@@ -114,11 +114,12 @@ test("a refreshable access-token expiry keeps the active inventory and local str
   assert.equal(client.store.find(scope, id)?.status, "saved");
 });
 
-test("transient failures debounce, recovery restores the profile and rejection locks it", async (t) => {
+test("transient failures and credential rejection preserve the scope, while verified revocation locks it", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "zenstream-reachability-"));
   let status = 200;
   let account = "me";
   let capabilities = 200;
+  let revoked;
   const server = require("node:http").createServer((req, res) => {
     res.writeHead(
       req.url.includes("/auth/")
@@ -131,7 +132,7 @@ test("transient failures debounce, recovery restores the profile and rejection l
     res.end(
       JSON.stringify(
         req.url.includes("/auth/")
-          ? { user: { id: account, username: "Owner" } }
+          ? revoked ? { detail: revoked } : { user: { id: account, username: "Owner" } }
           : { enabled: true, serverInstanceId: "server" },
       ),
     );
@@ -157,12 +158,12 @@ test("transient failures debounce, recovery restores the profile and rejection l
   await client.checkAvailability();
   assert.equal(client.snapshot().serverAvailable, true);
   assert.equal(client.snapshot().offline, true);
-  for (const code of [503, 401]) {
+  for (const code of [503, 401, 403]) {
     status = code;
     await client.setOffline(false);
     assert.equal(client.snapshot().offline, true);
     assert.equal(client.snapshot().profile, "Owner");
-    assert.equal(client.snapshot().reconnectIssue, code === 401 ? "authentication" : "unavailable");
+    assert.equal(client.snapshot().reconnectIssue, code === 503 ? "unavailable" : "authentication");
   }
   status = 200;
   await client.setOffline(false);
@@ -177,10 +178,15 @@ test("transient failures debounce, recovery restores the profile and rejection l
   await client.probe();
   assert.equal(client.snapshot().authenticated, true);
   await client.setOffline(true);
-  status = 403;
+  status = 401;
+  revoked = { code: "SESSION_REVOKED", accountId: "me", serverInstanceId: "other" };
   await client.setOffline(false);
-  assert.equal(client.snapshot().profile, null, "a rejected account must be locked");
+  assert.equal(client.snapshot().profile, "Owner");
+  revoked.serverInstanceId = "server";
+  await client.setOffline(false);
+  assert.equal(client.snapshot().profile, null, "a matching revocation must lock the profile");
   status = 200;
+  revoked = undefined;
   await client.probe();
   assert.equal(client.snapshot().authenticated, true);
   account = "new-user";
@@ -192,7 +198,9 @@ test("transient failures debounce, recovery restores the profile and rejection l
   assert.equal(client.snapshot().authenticated, true);
   status = 401;
   await client.probe();
-  assert.equal(client.snapshot().profile, null);
+  client.expireAuthentication("new-user");
+  assert.equal(client.snapshot().profile, "Owner");
+  assert.equal(client.snapshot().authenticated, false);
   assert.deepEqual(client.snapshot().entries, []);
 });
 

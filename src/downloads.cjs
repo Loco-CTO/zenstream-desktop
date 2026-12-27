@@ -29,9 +29,10 @@ async function hashMedia(path, signal) {
 }
 
 class HttpError extends Error {
-  constructor(status) {
+  constructor(status, detail) {
     super("Orchestrator returned " + status);
     this.status = status;
+    this.detail = detail;
   }
 }
 
@@ -450,7 +451,6 @@ class DesktopDownloads {
     this.offline = Boolean(this.profile) && this.store.get(this.modeKey, false);
     this.authenticated = false;
     this.connected = false;
-    this.verifiedScope = undefined;
     this.authenticationPending = undefined;
     this.handoverController = new AbortController();
   }
@@ -494,7 +494,8 @@ class DesktopDownloads {
     headers.set(
       "Cookie",
       values
-        .filter(({ name }) => sessionCookie.test(name))
+        .filter(({ name }) => sessionCookie.test(name) ||
+          (relative.pathname === "/api/auth/me" && refreshCookie.test(name)))
         .map(({ name, value }) => name + "=" + value)
         .join("; "),
     );
@@ -505,8 +506,13 @@ class DesktopDownloads {
       redirect: "error",
     });
     if (!response.ok) {
-      await response.body?.cancel();
-      throw new HttpError(response.status);
+      let detail;
+      if (relative.pathname === "/api/auth/me" && response.status === 401) {
+        detail = (await response.json().catch(() => null))?.detail;
+      } else {
+        await response.body?.cancel();
+      }
+      throw new HttpError(response.status, detail);
     }
     return response;
   }
@@ -659,7 +665,6 @@ class DesktopDownloads {
       AbortSignal.timeout(3500),
     ]);
     if (reconnect) this.reconnectSignal = signal;
-    let sameAccountConfirmed = false;
     try {
       const { user } = await this.json("/api/auth/me", signal);
       signal.throwIfAborted();
@@ -676,7 +681,6 @@ class DesktopDownloads {
       }
       // Identity changes take effect even if capability discovery fails.
       const previous = this.profile && JSON.parse(this.profile.scope);
-      sameAccountConfirmed = previous?.[1] === user.id;
       if (previous && previous[1] !== user.id) {
         this.clearProfile(false);
         this.emit();
@@ -734,7 +738,6 @@ class DesktopDownloads {
         ? Date.parse(info.serverTime) - Date.now()
         : null;
       this.authenticated = true;
-      this.verifiedScope = scope;
       this.authenticationPending = undefined;
       this.store.set(this.profileKey, this.profile);
       void this.refreshLists(reconnecting);
@@ -747,38 +750,23 @@ class DesktopDownloads {
         code: errorCode(error),
         scope: this.scopeTrace,
       }, { interval: 4000 });
-      if (reconnect && this.offline) {
-        this.reconnectIssue = error instanceof HttpError && [401, 403].includes(error.status)
-          ? "authentication" : "unavailable";
-        if (error instanceof HttpError && error.status === 403) this.invalidateReconnect();
+      const authRejected = error instanceof HttpError && [401, 403].includes(error.status);
+      const detail = authRejected ? error.detail : undefined;
+      if (this.profile && detail?.code === "SESSION_REVOKED" &&
+          detail.accountId === this.profile.accountId &&
+          detail.serverInstanceId === this.profile.serverId) {
+        this.invalidateReconnect();
+        this.connected = true;
         return;
       }
-      if (error instanceof HttpError && [401, 403].includes(error.status)) {
-        const scope = this.profile?.scope;
-        let refreshPossible = false;
-        if (error.status === 401 && scope && this.verifiedScope === scope) {
-          // The refresh cookie belongs to this server's Electron partition.
-          // Its value is never read or forwarded by the inventory probe.
-          try {
-            const cookies = await this.cookies.get({
-              url: this.origin + "/api/auth/refresh",
-            });
-            refreshPossible = cookies.some(({ name }) => refreshCookie.test(name));
-          } catch {
-            // Cookie storage can be temporarily unavailable. Preserve only the
-            // profile already verified in this window while access is uncertain.
-            refreshPossible = true;
-          }
-          if (controller.signal.aborted || this.stopped || this.profile?.scope !== scope)
-            return;
-        }
+      if (reconnect && this.offline) {
+        this.reconnectIssue = authRejected ? "authentication" : "unavailable";
+        return;
+      }
+      if (authRejected) {
         this.stopActive();
-        if (error.status === 401 && scope && (refreshPossible || sameAccountConfirmed)) {
-          this.authenticationPending = ++this.authenticationChecks;
-        } else {
-          // Only a verified, still-refreshable identity may keep the local scope.
-          this.clearProfile();
-        }
+        if (this.profile && error.status === 401)
+          this.authenticationPending ??= ++this.authenticationChecks;
         this.connected = true;
       } else if (!this.profile) {
         this.connected = error instanceof HttpError;
@@ -1163,7 +1151,6 @@ class DesktopDownloads {
     this.stopActive(abortProbe);
     this.stopLocalStreams();
     this.profile = null;
-    this.verifiedScope = undefined;
     this.authenticationPending = undefined;
     this.authenticated = false;
     if (persist) {
@@ -1184,8 +1171,9 @@ class DesktopDownloads {
   expireAuthentication(accountId) {
     if (!this.authenticationPending || this.profile?.accountId !== accountId)
       return;
-    this.clearProfile();
-    this.emit();
+    // Renderer refresh failure requires sign-in. Only a fresh server identity
+    // probe can confirm revocation of the scoped offline authorization.
+    void this.probe();
   }
 
   prepareLogout() {

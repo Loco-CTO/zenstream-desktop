@@ -12,7 +12,7 @@ The [preload bridge](../src/preload.cjs) exposes Desktop capabilities through `w
 
 Check [download recovery](../test/downloads.test.cjs), [folder moves](../test/download-folder.test.cjs) and [server isolation](../test/server-address.test.cjs) when changing local data handling.
 
-An established account and server scope is retained while the browser refreshes its access token. Download transfers require validated online access. A verified identity change, logout or rejected refresh releases the current scope without removing its data. The local media protocol checks the active scope on file requests.
+An established account and server scope remains available for local playback when online credentials expire or a refresh is rejected. New download transfers require validated online access. Explicit logout, a verified identity change, or an Orchestrator revocation for the matching account and server locks the local scope while retaining downloaded files. A disconnected client can enforce revocations it has already observed. The local media protocol checks the active scope on file requests.
 
 ## Diagnostics
 
