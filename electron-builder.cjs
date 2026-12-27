@@ -101,7 +101,7 @@ module.exports = {
   win: {
     target: "nsis",
     icon: path.join(web, "public", "icon.png"),
-    ...(signed && { publisherName: publisher }),
+    ...(signed && { signtoolOptions: { publisherName: [publisher] } }),
   },
   nsis: {
     oneClick: false,
