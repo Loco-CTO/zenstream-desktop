@@ -1,12 +1,12 @@
 const assert = require("node:assert/strict");
-const { mkdir, mkdtemp, readFile, rename, rm, writeFile } = require("node:fs/promises");
+const { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
 const { replacement } = require("../src/update-replacement.cjs");
 
 async function fixture(t) {
-  const root = await mkdtemp(join(tmpdir(), "zenstream-replacement-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "zenstream-replacement-")));
   t.after(() => rm(root, { recursive: true, force: true }));
   const installation = join(root, "installed");
   const transaction = join(root, "transaction");
