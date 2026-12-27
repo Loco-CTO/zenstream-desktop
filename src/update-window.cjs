@@ -9,13 +9,14 @@ function createUpdateWindow({ parent, icon, locale = "en", actions, setup = fals
   const channel = `desktop-update-window:${randomUUID()}`;
   const window = new BrowserWindow({
     parent,
+    frame: false,
     show: false,
     width: 560,
     height: setup ? 535 : 420,
     minWidth: 400,
     minHeight: setup ? 470 : 365,
+    maximizable: false,
     backgroundColor: "#080808",
-    autoHideMenuBar: true,
     title: "ZenStream",
     icon,
     webPreferences: {
@@ -29,12 +30,14 @@ function createUpdateWindow({ parent, icon, locale = "en", actions, setup = fals
       nodeIntegration: false,
     },
   });
+  window.setMenu(null);
   ipcMain.handle(channel, (event, action, value) => {
     if (event.sender !== window.webContents || event.senderFrame?.url !== shortcut ||
         event.sender.mainFrame !== event.senderFrame) {
       throw new Error("Invalid update window caller.");
     }
     if (action === "close") return window.close();
+    if (action === "minimize") return window.minimize();
     if (!["snapshot", "download", "cancel", "apply", "configureSetup", "installSetup", "finishSetup"].includes(action) || !actions[action]) {
       throw new Error("Invalid update window action.");
     }

@@ -1,5 +1,6 @@
 const strings = {
   en: {
+    minimizeWindow: "Minimize",
     "setup-welcome": ["Install ZenStream Desktop", "Connect to your server, stream your library, and play saved downloads."],
     "setup-options": ["Installation options", "Choose where to install ZenStream Desktop."],
     "setup-checking": ["Preparing installation", "Checking the destination and package."],
@@ -30,6 +31,7 @@ const strings = {
     stable: "Stable", preview: "Preview", download: "Download", retry: "Retry", cancel: "Cancel download", close: "Close", install: "Install and restart",
   },
   ja: {
+    minimizeWindow: "最小化",
     "setup-welcome": ["ZenStream Desktop をインストール", "サーバーに接続して、ライブラリやダウンロード済みの作品を再生できます。"],
     "setup-options": ["インストールの設定", "ZenStream Desktop のインストール先を選択してください。"],
     "setup-checking": ["インストールの準備中", "インストール先とパッケージを確認しています。"],
@@ -68,6 +70,14 @@ document.documentElement.lang = locale;
 const element = (id) => document.getElementById(id);
 const progress = document.querySelector("progress");
 const busyPhases = new Set(["preparing", "waiting", "installing", "restarting", "verifying", "restoring"]);
+const windowClose = element("window-close");
+const windowMinimize = element("window-minimize");
+windowClose.onclick = api.close;
+windowClose.title = copy.close;
+windowClose.setAttribute("aria-label", copy.close);
+windowMinimize.onclick = api.minimize;
+windowMinimize.title = copy.minimizeWindow;
+windowMinimize.setAttribute("aria-label", copy.minimizeWindow);
 let actionPending = false;
 let previousSetupPhase;
 
@@ -89,6 +99,7 @@ function renderSetup(state) {
   const phase = state.status;
   const [title, detail] = copy[phase];
   const working = ["setup-checking", "setup-installing", "setup-verifying"].includes(phase);
+  windowClose.disabled = working;
   const options = phase === "setup-options";
   text("heading", title);
   text("description", state.existing && ["setup-options", "setup-welcome"].includes(phase) ? copy.existing : detail);
@@ -140,6 +151,7 @@ function render(state) {
 
   const downloading = phase === "downloading";
   const working = busyPhases.has(phase);
+  windowClose.disabled = working;
   element("meter").hidden = !downloading && !working;
   if (downloading && state.total > 0) {
     const percent = Math.min(100, (100 * state.received) / state.total);

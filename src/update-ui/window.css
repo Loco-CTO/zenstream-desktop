@@ -1,14 +1,59 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body {
+  display: grid;
+  grid-template-rows: 32px minmax(0, 1fr);
+  height: 100dvh;
   margin: 0;
+  overflow: hidden;
+  border: 1px solid var(--c-glass-border, #333);
   background: var(--background, #080808);
   color: var(--foreground, #f2f2f2);
   font: 14px var(--font-noto-sans, "Noto Sans"), "Segoe UI", sans-serif;
   color-scheme: dark;
-  scrollbar-color: #444 var(--background, #080808);
 }
-main { padding: 24px 32px; min-height: 100vh; display: flex; flex-direction: column; gap: 20px; }
+.titlebar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-left: 12px;
+  background: var(--card, #111111);
+  color: #c5c5c5;
+  font-size: 12px;
+  font-weight: 600;
+  user-select: none;
+  -webkit-app-region: drag;
+}
+.window-controls { display: flex; align-self: stretch; -webkit-app-region: no-drag; }
+.window-controls button {
+  position: relative;
+  width: 44px;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+}
+.window-controls button:hover { background-color: #292929; }
+.window-controls button.close:hover { background-color: #b52433; color: white; }
+.window-controls button:focus-visible { outline-offset: -3px; }
+.window-controls button::before, .window-controls button.close::after {
+  content: "";
+  position: absolute;
+  inset: 50% auto auto 50%;
+  width: 10px;
+  height: 1px;
+  background: currentColor;
+  transform: translate(-50%, -50%);
+}
+.window-controls button.close::before { transform: translate(-50%, -50%) rotate(45deg); }
+.window-controls button.close::after { transform: translate(-50%, -50%) rotate(-45deg); }
+.window-body { overflow: auto; }
+.window-body::-webkit-scrollbar { width: 7px; height: 7px; }
+.window-body::-webkit-scrollbar-track { background: transparent; }
+.window-body::-webkit-scrollbar-thumb { background: #474747; border: 1px solid var(--background, #080808); border-radius: 8px; }
+.window-body::-webkit-scrollbar-thumb:hover { background: #686868; }
+main { padding: 24px 32px; min-height: 100%; display: flex; flex-direction: column; gap: 20px; }
 header { display: flex; gap: 10px; align-items: center; font-size: 17px; font-weight: 650; }
 section { flex: 1; }
 h1 { margin: 0; font-size: 25px; line-height: 1.25; }
