@@ -172,11 +172,13 @@ async function worker(app, id) {
   if (basename(process.execPath) !== name || resolve(directory) !== workerLocation(profile, id)) {
     throw new Error("Invalid updater location.");
   }
+  // Configure the separate worker profile before any asynchronous work lets
+  // Electron initialize Chromium's storage and debugger in the app profile.
+  app.setPath("userData", directory);
+  if (!app.requestSingleInstanceLock()) return app.quit();
   const active = join(updates(profile), "active");
   if ((await readFile(active, "utf8")) !== id) return app.quit();
   const task = await read(join(directory, "handoff.json"));
-  app.setPath("userData", directory);
-  if (!app.requestSingleInstanceLock()) return app.quit();
   await app.whenReady();
   let status = "preparing";
   const snapshot = () => ({ status, available: task.expected.version,
