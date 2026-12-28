@@ -46,7 +46,7 @@ async function downloadVerifiedUpdate({
     });
     if (response.status !== 200 || !response.body) {
       await response.body?.cancel();
-      throw new Error("Update download failed. Retry the download.");
+      throw Object.assign(new Error("Update download failed. Retry the download."), { code: "UPDATE_NETWORK" });
     }
     const meter = new Transform({
       transform(chunk, _encoding, callback) {

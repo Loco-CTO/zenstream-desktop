@@ -580,6 +580,7 @@ async function launch() {
     trust: projectUpdateTrust,
     installedVersion: app.getVersion(),
     arch: process.arch,
+    diagnose: (failure) => diagnostics?.record("updates.failed", failure),
     install:
       process.platform === "win32" && app.isPackaged
         ? async (installer, envelope) => {

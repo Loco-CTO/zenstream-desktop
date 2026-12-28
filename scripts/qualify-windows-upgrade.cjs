@@ -9,8 +9,8 @@ const { tmpdir } = require("node:os");
 const { dirname, join, resolve } = require("node:path");
 const { setTimeout: wait } = require("node:timers/promises");
 
-const baseline = "1.13.0-rc.3";
-const target = "1.13.0-rc.4";
+const baseline = "1.13.0-rc.5";
+const target = "1.13.0-rc.6";
 const manifestName = `ZenStream-Update-${target}-x64.json`;
 const installerName = `ZenStream-Setup-${target}-x64.exe`;
 const releasePath = `/Loco-CTO/zenstream-desktop/releases/download/v${target}/`;
@@ -192,7 +192,7 @@ async function testUpgrade(executable, profile, directory, evidence) {
   db.db.close();
 
   const manifest = JSON.parse(await readFile(join(directory, manifestName), "utf8"));
-  assert.equal(manifest.installer.layout, "staged-nsis-v1");
+  assert.equal(manifest.installer.layout, "staged-nsis-v2");
   const server = await startFeed(directory, manifest);
   const trace = createWriteStream(join(evidence, "baseline-runtime.log"));
   const controlPort = server.address().port;
@@ -212,7 +212,7 @@ async function testUpgrade(executable, profile, directory, evidence) {
     const main = await requireEventually(async () => {
       const page = await appPage(profile);
       return page && (await evaluate(page, "window.zenstreamDesktop?.build?.desktopVersion")) === baseline && page;
-    }, "installed RC3-versioned renderer");
+    }, "installed RC5-versioned renderer");
     assert.equal((await evaluate(main, "window.zenstreamDesktop.updatePreferences.check()")).status, "available");
     await evaluate(main, "window.zenstreamDesktop.updatePreferences.download()");
     const form = await requireEventually(() => updatePage(profile), "native download window");
@@ -258,7 +258,7 @@ async function testUpgrade(executable, profile, directory, evidence) {
     const upgraded = await requireEventually(async () => {
       const page = await appPage(profile);
       return page && (await evaluate(page, "window.zenstreamDesktop?.build?.desktopVersion")) === target && page;
-    }, "real restarted RC4 renderer");
+    }, "real restarted RC6 renderer");
     await screenshot(upgraded, evidence, "10-restarted-app");
     if ((await stat(join(evidence, "06-installing.png")).catch(() => null))?.size > 1000) {
       observed.add("Installing update");

@@ -61,6 +61,20 @@ test("restores previous binaries when candidate startup cannot be confirmed", as
   assert.equal(await readFile(join(options.installation, "version"), "utf8"), "previous");
 });
 
+test("recovers when the candidate was moved before the journal could be updated", async (t) => {
+  const { options, attempt, profile } = await fixture(t);
+  await writeFile(join(options.transaction, "replacement.json"), JSON.stringify({
+    id: options.id, installed: options.installation, phase: "replacing",
+  }));
+  await rename(options.installation, attempt.backup);
+  await rename(attempt.candidate, options.installation);
+  const resumed = await replacement(options);
+  assert.equal(await resumed.restore(), true);
+  assert.equal(await resumed.phase(), "restored");
+  assert.equal(await readFile(join(options.installation, "version"), "utf8"), "previous");
+  assert.equal(await readFile(join(profile, "download"), "utf8"), "saved media");
+});
+
 test("rejects a download or profile inside the application directory", async (t) => {
   const { options } = await fixture(t);
   const folder = join(options.installation, "downloads");

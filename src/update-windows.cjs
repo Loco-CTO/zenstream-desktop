@@ -1,7 +1,9 @@
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
-const { join } = require("node:path");
-const { realpath } = require("node:fs/promises");
+const { basename, dirname, join, resolve } = require("node:path");
+const { realpath, rm, writeFile } = require("node:fs/promises");
+const { createHash } = require("node:crypto");
+const { recoveryScript } = require("./update-integrity.cjs");
 
 const exec = promisify(execFile);
 const product = "6a5abe27-f987-57b2-955e-e222daa1475a";
@@ -27,11 +29,17 @@ async function value(key, name) {
 }
 
 async function installedVersion(directory) {
+  await validateInstallation(directory);
+  return value(uninstall, "DisplayVersion");
+}
+
+async function validateInstallation(directory) {
   const registered = await value(`HKCU\\Software\\${product}`, "InstallLocation");
-  if ((await realpath(registered)).toLowerCase() !== (await realpath(directory)).toLowerCase()) {
+  // The application directory can be absent between the two journaled renames.
+  const canonical = async (path) => join(await realpath(dirname(resolve(path))), basename(path)).toLowerCase();
+  if ((await canonical(registered)) !== (await canonical(directory))) {
     throw new Error("The Windows registration points to another installation.");
   }
-  return value(uninstall, "DisplayVersion");
 }
 
 async function setVersion(version) {
@@ -52,18 +60,48 @@ async function setupRegistrations() {
   return results.filter(Boolean);
 }
 
-async function armRecovery(executable, id) {
-  if (/["\r\n]/.test(executable)) {
-    throw new Error("The update recovery path is invalid.");
-  }
-  const command = `"${executable}" --zenstream-update-worker=${id}`;
-  // Windows limits a Run value command line to 260 characters.
-  if (command.length > 259) throw new Error("The profile path is too long for Windows update recovery.");
-  await reg("add", runKey, "/v", recovery, "/t", "REG_SZ", "/d", command, "/f");
+function recoveryPath(id) {
+  if (!/^[a-f0-9]{32}$/.test(id)) throw new Error("Invalid recovery transaction.");
+  if (!process.env.APPDATA) throw new Error("The Windows profile is unavailable.");
+  // A short, exclusively created name keeps the verified Run command within
+  // Windows' 260-character limit. The script contains the full runtime path.
+  return join(process.env.APPDATA, `${id.slice(0, 8)}.ps1`);
 }
 
-async function disarmRecovery() {
+function recoveryCommand(id, hash) {
+  if (!/^[a-f0-9]{32}$/.test(id) || !/^[a-f0-9]{64}$/.test(hash)) {
+    throw new Error("Invalid recovery verification.");
+  }
+  const path = `($env:APPDATA+'\\${id.slice(0, 8)}.ps1')`;
+  const command = `"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -nop -ep Bypass -c "$env:PSModulePath=$PSHOME+'\\Modules';$p=${path};if((Get-FileHash -Li $p).Hash-eq'${hash}'){&$p}"`;
+  if (command.length > 259) throw new Error("The recovery command is too long.");
+  return command;
+}
+
+async function armRecovery(executable, id, digest) {
+  if (!/^[a-f0-9]{32}$/.test(id) || /["'\r\n]/.test(executable)) {
+    throw new Error("The update recovery path is invalid.");
+  }
+  const runtime = dirname(executable);
+  const script = recoveryPath(id);
+  // Windows PowerShell 5 reads scripts without a BOM using the system code page.
+  const contents = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(await recoveryScript(runtime, digest))]);
+  const hash = createHash("sha256").update(contents).digest("hex");
+  const command = recoveryCommand(id, hash);
+  // Windows limits a Run value command line to 260 characters.
+  if (command.length > 259) throw new Error("The profile path is too long for Windows update recovery.");
+  await writeFile(script, contents, { flag: "wx", mode: 0o600 });
+  try {
+    await reg("add", runKey, "/v", recovery, "/t", "REG_EXPAND_SZ", "/d", command, "/f");
+  } catch (error) {
+    await rm(script, { force: true }).catch(() => console.error("Desktop recovery script cleanup failed."));
+    throw error;
+  }
+}
+
+async function disarmRecovery(id) {
   await reg("delete", runKey, "/v", recovery, "/f");
+  await rm(recoveryPath(id), { force: true });
 }
 
 async function verifyPublisher(reference, other) {
@@ -86,7 +124,18 @@ async function verifyPublisher(reference, other) {
     },
     windowsHide: true,
     timeout: 45000,
+  }).catch(() => {
+    throw Object.assign(new Error("Windows publisher verification failed."), { code: "PUBLISHER_INVALID" });
   });
+}
+
+function publisherPolicy(signedInstallation, descriptor) {
+  if (typeof signedInstallation !== "boolean" || typeof descriptor.publisherRequired !== "boolean" ||
+      (signedInstallation && !descriptor.publisherRequired)) {
+    throw Object.assign(new Error("The update does not satisfy the installed publisher policy."), {
+      code: "PUBLISHER_INVALID",
+    });
+  }
 }
 
 async function stopStartedApplication(child) {
@@ -96,4 +145,4 @@ async function stopStartedApplication(child) {
   });
 }
 
-module.exports = { installedVersion, setVersion, setupRegistrations, armRecovery, disarmRecovery, verifyPublisher, stopStartedApplication };
+module.exports = { installedVersion, validateInstallation, setVersion, setupRegistrations, armRecovery, disarmRecovery, recoveryCommand, verifyPublisher, publisherPolicy, stopStartedApplication };
