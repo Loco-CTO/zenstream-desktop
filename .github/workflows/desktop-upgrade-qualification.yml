@@ -56,14 +56,18 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: 24
+          node-version-file: desktop/.node-version
+      - name: Set up npm
+        run: npm install --global npm@11.8.0
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
         with:
           version: 11.10.0
           package_json_file: web/package.json
-      - run: npm ci
+      - run: npm ci --strict-peer-deps
         working-directory: desktop
-      - run: pnpm install --frozen-lockfile
+      - run: npm run check:dependencies
+        working-directory: desktop
+      - run: pnpm install --frozen-lockfile --strict-peer-dependencies
         working-directory: web
       - name: Build unsigned packages and run installed upgrade
         working-directory: desktop

@@ -28,7 +28,22 @@ on:
 permissions:
   contents: read
 jobs:
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .node-version
+      - name: Set up npm
+        run: npm install --global npm@11.8.0
+      - run: npm ci --strict-peer-deps
+      - run: npm run check:dependencies
   resolve:
+    needs: dependencies
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
@@ -76,14 +91,17 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: 24
+          node-version-file: zenstream-desktop/.node-version
+      - name: Set up npm
+        run: npm install --global npm@11.8.0
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
         with:
           version: 11.10.0
           package_json_file: zenstream/package.json
-      - run: pnpm install --frozen-lockfile
+      - run: pnpm install --frozen-lockfile --strict-peer-dependencies
         working-directory: zenstream
-      - run: npm ci
+      - run: npm ci --strict-peer-deps
+      - run: npm run check:dependencies
       - run: npm test
       - run: pnpm exec vitest run desktop
         working-directory: zenstream
@@ -254,3 +272,14 @@ jobs:
           if [[ "$TAG" == *-rc.* ]]; then flags+=(--prerelease); fi
           gh release create "$TAG" --draft --target "$GITHUB_SHA" "${flags[@]}" \
             --title "ZenStream Desktop $TAG" --notes "Web $WEB ($SHA). Desktop $GITHUB_SHA. [Downloads and release notes](https://zenstream.dev/download/desktop/#$TAG) | [Documentation](https://zenstream.dev/docs/desktop/)" files/*
+
+  dependency-compatibility:
+    name: Dependency compatibility
+    needs: [dependencies]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful validation
+        env:
+          RESULT: ${{ needs.dependencies.result }}
+        run: test "$RESULT" = success
