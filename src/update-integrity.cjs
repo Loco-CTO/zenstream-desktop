@@ -118,26 +118,28 @@ async function recoveryScript(root, expected) {
   if (!/^[a-f0-9]{32}$/.test(id)) throw new Error("Invalid recovery transaction.");
   const escaped = root.replaceAll("'", "''");
   return `$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $env:PSModulePath = $PSHOME + '\\Modules'
 $root = '${escaped}'
 $entries = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${inventory}')) | ConvertFrom-Json
 $expected = @{}
 foreach ($entry in $entries) { $expected[$entry[0]] = $entry }
 $pending = [Collections.Generic.Stack[string]]::new()
-$pending.Push($root)
+$pending.Push('')
 $count = 0
 while ($pending.Count) {
-  $dir = $pending.Pop()
+  $prefix = $pending.Pop()
+  $dir = if ($prefix) { Join-Path $root $prefix } else { $root }
   foreach ($item in Get-ChildItem -LiteralPath $dir -Force) {
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 1 }
-    if ($item.PSIsContainer) { $pending.Push($item.FullName); continue }
-    $name = $item.FullName.Substring($root.Length + 1).Replace('\\', '/')
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Recovery runtime contains a link.' }
+    $name = if ($prefix) { $prefix + '/' + $item.Name } else { $item.Name }
+    if ($item.PSIsContainer) { $pending.Push($name); continue }
     $entry = $expected[$name]
-    if (!$entry -or $item.Length -ne $entry[1] -or (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA512).Hash -ne $entry[2]) { exit 1 }
+    if (!$entry -or $item.Length -ne $entry[1] -or (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA512).Hash -ne $entry[2]) { throw 'Recovery runtime verification failed.' }
     $count++
   }
 }
-if ($count -ne $entries.Count) { exit 1 }
+if ($count -ne $entries.Count) { throw 'Recovery runtime is incomplete.' }
 Start-Process -FilePath (Join-Path $root 'Updater.exe') -WorkingDirectory $root -ArgumentList '--zenstream-update-worker=${id}'
 `;
 }

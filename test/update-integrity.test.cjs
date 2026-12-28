@@ -49,19 +49,24 @@ test("Windows recovery verifies the runtime before launching it", { skip: proces
   t.after(() => rm(root, { recursive: true, force: true }));
   const transaction = join(root, "0".repeat(32));
   const runtime = join(transaction, "runtime");
-  await mkdir(runtime, { recursive: true });
+  await mkdir(join(runtime, "resources", "locales"), { recursive: true });
   await writeFile(join(runtime, "Updater.exe"), "worker");
+  const nested = join(runtime, "resources", "locales", "en.pak");
+  await writeFile(nested, "locale");
   const digest = await payloadDigest(runtime);
   const script = join(root, "recovery.ps1");
-  await writeFile(script, await recoveryScript(runtime, digest));
+  await writeFile(script, "\ufeff" + await recoveryScript(runtime, digest));
   // Replace Start-Process in this test so no executable is launched.
   const command = "function Start-Process { $global:launched = $true }; $global:launched = $false; & $env:TEST_RECOVERY_SCRIPT; if (!$global:launched) { exit 2 }";
   const run = () => promisify(execFile)("powershell.exe", ["-NoProfile", "-NonInteractive",
     "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(command, "utf16le").toString("base64")],
   { env: { ...process.env, TEST_RECOVERY_SCRIPT: script } });
   await run();
+  await writeFile(nested, "tampered");
+  await assert.rejects(run(), /Recovery runtime verification failed/);
+  await writeFile(nested, "locale");
   await writeFile(join(runtime, "Updater.exe"), "tampered");
-  await assert.rejects(run());
+  await assert.rejects(run(), /Recovery runtime verification failed/);
 });
 
 test("the Windows Run command checks the recovery script before executing it", { skip: process.platform !== "win32" }, async (t) => {
