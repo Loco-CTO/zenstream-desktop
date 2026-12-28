@@ -4,7 +4,7 @@ const worker = process.argv.find((arg) => arg.startsWith("--zenstream-update-wor
 const setup = process.argv.indexOf("--zenstream-setup-ui");
 if (worker) {
   require("./update-worker.cjs").worker(app, worker.split("=")[1]).catch((error) => {
-    console.error("Desktop updater could not start:", error.message);
+    console.error("Desktop updater could not start.", JSON.stringify(require("./update-errors.cjs").updateFailure("verify-worker", error)));
     app.exit(1);
   });
 } else if (setup !== -1) {

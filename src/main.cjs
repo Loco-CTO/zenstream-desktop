@@ -73,6 +73,7 @@ let windowIcon;
 let taskbarPlayback;
 let appScaling;
 let web;
+let webShutdownRequested = false;
 let gateway;
 let service;
 let upstream;
@@ -580,6 +581,7 @@ async function launch() {
     trust: projectUpdateTrust,
     installedVersion: app.getVersion(),
     arch: process.arch,
+    diagnose: (failure) => diagnostics?.record("updates.failed", failure),
     install:
       process.platform === "win32" && app.isPackaged
         ? async (installer, envelope) => {
@@ -851,6 +853,19 @@ app.on("before-quit", (event) => {
         app.quit();
       });
     }
+    return;
+  }
+  // The bundled Web server runs from the installed executable. Wait for its
+  // exit before allowing the updater to exchange the installation directory.
+  if (web && web.exitCode === null && web.signalCode === null && !webShutdownRequested) {
+    event.preventDefault();
+    webShutdownRequested = true;
+    const exited = new Promise((done) => {
+      web.once("exit", done);
+      web.once("error", done);
+    });
+    web.kill();
+    void Promise.race([exited, wait(5000, undefined, { ref: false })]).finally(() => app.quit());
     return;
   }
   background?.dispose();

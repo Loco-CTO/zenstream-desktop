@@ -1,10 +1,14 @@
-name: Signed Desktop upgrade qualification
+name: Unsigned Desktop upgrade qualification
 on:
   pull_request:
     paths:
       - '.github/workflows/desktop-upgrade-qualification.yml'
       - 'scripts/qualify-windows-upgrade*'
       - 'scripts/sign-desktop-update.cjs'
+      - 'scripts/build-update-integrity.cjs'
+      - 'scripts/qualify-release-*'
+      - 'scripts/verify-desktop-release.cjs'
+      - 'test/update-*'
       - 'assets/setup.nsh'
       - 'electron-builder.cjs'
       - 'deploy/web-revision.txt'
@@ -22,7 +26,7 @@ permissions:
   contents: read
 
 jobs:
-  signed-in-place-upgrade:
+  unsigned-in-place-upgrade:
     runs-on: windows-latest
     timeout-minutes: 38
     strategy:
@@ -52,22 +56,26 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: 24
+          node-version-file: desktop/.node-version
+      - name: Set up npm
+        run: npm install --global npm@11.8.0
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
         with:
           version: 11.10.0
           package_json_file: web/package.json
-      - run: npm ci
+      - run: npm ci --strict-peer-deps
         working-directory: desktop
-      - run: pnpm install --frozen-lockfile
+      - run: npm run check:dependencies
+        working-directory: desktop
+      - run: pnpm install --frozen-lockfile --strict-peer-dependencies
         working-directory: web
-      - name: Build signed disposable packages and run installed upgrade
+      - name: Build unsigned packages and run installed upgrade
         working-directory: desktop
         run: ./scripts/qualify-windows-upgrade.ps1 -WebDirectory ../web -EvidenceDirectory ../upgrade-evidence -Mode ${{ matrix.mode }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: desktop-signed-${{ matrix.mode }}-evidence
+          name: desktop-unsigned-${{ matrix.mode }}-evidence
           path: upgrade-evidence/
           if-no-files-found: warn
           retention-days: 14

@@ -24,7 +24,7 @@ global.fetch = (request, options) => {
   const preview = url.origin === "https://api.github.com" &&
     url.pathname === "/repos/Loco-CTO/zenstream/branches/preview";
   const asset = url.origin === "https://github.com" &&
-    url.pathname.startsWith("/Loco-CTO/zenstream-desktop/releases/download/v1.13.0-rc.4/");
+    url.pathname.startsWith("/Loco-CTO/zenstream-desktop/releases/download/v1.13.0-rc.6/");
   if (releases || preview || asset) {
     return onlineFetch(new URL(url.pathname + url.search, feed), options);
   }
