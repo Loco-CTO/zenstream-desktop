@@ -1,13 +1,4 @@
-const { createHash, randomBytes, randomUUID } = require("node:crypto");
-
-function transferScope(store, upstream, serverId, accountId) {
-  const scope = JSON.stringify([serverId, accountId, upstream]);
-  const legacy = JSON.stringify([serverId, accountId]);
-  if (store.get("scope-owner:" + legacy, null) !== upstream) return scope;
-  if (store.list(scope).length || store.get("sync:" + scope, null))
-    throw new Error("Multiple local download profiles require review.");
-  return legacy;
-}
+const { createHash } = require("node:crypto");
 
 function cursorFor(store, scope, deviceId) {
   const state = store.get("sync:" + scope, null);
@@ -77,65 +68,6 @@ class DesktopAccountTransfer {
       body: body ? JSON.stringify(body) : undefined,
     });
     return response.json();
-  }
-
-  async stage(id) {
-    const inner = this.downloads;
-    const profile = inner.profile;
-    this.requireCurrent(profile);
-    if (!/^[a-f0-9-]{36}$/i.test(id ?? "")) throw new Error("Invalid transfer operation.");
-    const { preparations } = await this.api("");
-    this.requireCurrent(profile);
-    const prep = preparations?.find((entry) => entry.operationId === id);
-    if (prep?.state !== "preparing" || prep.serverInstanceId !== profile.serverId ||
-        ![prep.sourceAccountId, prep.destinationAccountId].includes(profile.accountId))
-      throw new Error("The current account has no active preparation for this transfer.");
-    const fromSource = prep.sourceAccountId === profile.accountId;
-    const deviceId = this.store.installationDeviceId(inner.upstream.href);
-    let journal = this.store.get(this.key, null);
-    if (!journal) {
-      if (!fromSource) throw new Error("Stage this installation while signed in as the source account first.");
-      const sourceScope = transferScope(this.store, inner.upstream.href, profile.serverId, prep.sourceAccountId);
-      const destinationScope = transferScope(this.store, inner.upstream.href, profile.serverId, prep.destinationAccountId);
-      journal = {
-        id, upstream: inner.upstream.href, serverId: profile.serverId, deviceId,
-        sourceAccountId: prep.sourceAccountId, destinationAccountId: prep.destinationAccountId,
-        sourceScope, destinationScope, stageId: randomUUID(), stageSecret: randomBytes(32).toString("hex"),
-        sourceCursor: cursorFor(this.store, sourceScope, deviceId),
-        destinationCursor: cursorFor(this.store, destinationScope, deviceId),
-        downloads: inventory(this.store, sourceScope, destinationScope),
-      };
-      journal.inventoryDigest = planDigest(journal);
-      this.store.set(this.key, journal);
-    }
-    if (journal.id !== id || journal.deviceId !== deviceId ||
-        journal.serverId !== profile.serverId || journal.sourceAccountId !== prep.sourceAccountId ||
-        journal.destinationAccountId !== prep.destinationAccountId ||
-        profile.scope !== (fromSource ? journal.sourceScope : journal.destinationScope) ||
-        planDigest(journal) !== journal.inventoryDigest)
-      throw new Error("A different local account transfer is awaiting resolution.");
-    const cursor = fromSource ? journal.sourceCursor : journal.destinationCursor;
-    if (!sameCursor(cursor, cursorFor(this.store, profile.scope, deviceId)))
-      throw new Error("The synchronized cursor changed after staging.");
-    const collisions = Object.fromEntries(journal.downloads.filter((item) => item.destinationId)
-      .map(({ itemId, choice }) => [itemId, choice]));
-    const staged = await this.api("/" + id + "/stage", {
-      version: 1, serverInstanceId: profile.serverId, deviceId, syncDeviceId: cursor.deviceId,
-      sequence: cursor.sequence, acknowledgedOperationId: cursor.acknowledgedOperationId,
-      stageId: journal.stageId, stageSecret: journal.stageSecret,
-      inventoryDigest: journal.inventoryDigest, collisions,
-    });
-    if (staged?.version !== 1 || staged.state !== "staged" || staged.stageId !== journal.stageId)
-      throw new Error("The server did not confirm this installation was staged.");
-    return { state: staged.state };
-  }
-
-  requireCurrent(profile) {
-    const inner = this.downloads;
-    if (!profile || !inner.authenticated || inner.profile !== profile || inner.offline ||
-        inner.handoverPending || inner.stopped || inner.moving || inner.running || inner.preparing ||
-        inner.syncController)
-      throw new Error("Sign in online and wait for this installation to finish synchronizing.");
   }
 
   async recover() {
