@@ -15,6 +15,7 @@ function previewServer({
   originalMime = "video/mp4",
   holdTransfer,
   includeBundleContext = false,
+  imageStatus = () => 200,
   subtitleMetadata = [{ displayTitle: "English", language: "en" }],
 }) {
   const serverId = "desktop-preview";
@@ -25,6 +26,8 @@ function previewServer({
   const assetRequests = [];
   const transfers = [];
   const sync = [];
+  const catalogRequests = [];
+  const imageRequests = [];
   const vtt =
     "WEBVTT\n\n00:00:00.000 --> 00:00:30.000\nCaminandes · Llama Drama\n";
   const item = (id, name, type, extra = {}) => ({
@@ -305,7 +308,11 @@ function previewServer({
         return;
       }
       if (/\/images\/(Primary|Backdrop)$/.test(path)) {
-        response.writeHead(200, { "Content-Type": "image/jpeg" });
+        const parts = path.split("/");
+        const id = decodeURIComponent(parts.at(-3));
+        const type = parts.at(-1);
+        imageRequests.push({ id, type });
+        response.writeHead(imageStatus(id, type), { "Content-Type": "image/jpeg" });
         response.end(artwork);
         return;
       }
@@ -335,7 +342,8 @@ function previewServer({
       }
       if (/^\/api\/catalog\/items\/[^/]+$/.test(path)) {
         const record = catalog.find((x) => x.id === path.split("/").at(-1));
-        json(response, { item: record }, record ? 200 : 404);
+        catalogRequests.push(path.split("/").at(-1));
+        json(response, record ?? {}, record ? 200 : 404);
         return;
       }
       if (path === "/api/catalog/music/albums/" + album.id) {
@@ -369,7 +377,7 @@ function previewServer({
       else response.end();
     }
   });
-  return { server, transfers, assetRequests, sync };
+  return { server, transfers, assetRequests, sync, catalogRequests, imageRequests };
 }
 
 if (require.main === module) {

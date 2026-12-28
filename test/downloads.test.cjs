@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { randomBytes } = require("node:crypto");
-const { mkdir, mkdtemp, open, rm, writeFile } = require("node:fs/promises");
+const { mkdir, mkdtemp, open, rename, rm, stat, writeFile } = require("node:fs/promises");
 const { join } = require("node:path");
 const { tmpdir } = require("node:os");
 const { setTimeout: delay } = require("node:timers/promises");
@@ -404,6 +404,188 @@ test("a single episode retains library, series, season and separate saved artwor
   }
 });
 
+test("repairs missing backdrops for saved media after the prepared asset expires", async (t) => {
+  const picture = Buffer.from("backdrop fixture");
+  let failBackdrop = true;
+  const { server, catalogRequests, imageRequests, assetRequests } = previewServer({
+    video: randomBytes(128),
+    artwork: picture,
+    imageStatus: (id, type) =>
+      failBackdrop && id === "caminandes" && type === "Backdrop" ? 503 : 200,
+  });
+  const origin = await listen(server);
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-artwork-repair-"));
+  const options = {
+    upstream: new URL(origin), origin, directory, changed() {},
+    cookies: { get: async () => [{ name: "zenstream-session", value: "preview-only" }] },
+  };
+  const service = new DesktopDownloads(options);
+  let reopened;
+  t.after(async () => {
+    await service.stop();
+    await reopened?.stop();
+    server.closeAllConnections();
+    server.close();
+    service.store.db.close();
+    reopened?.store.db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await service.probe();
+  const scope = service.profile.scope;
+  const id = "00000000-0000-4000-8000-000000000009";
+  const folder = service.store.folder(id);
+  const media = Buffer.from("saved local media");
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, "media"), media);
+  await writeFile(join(folder, "artwork"), picture);
+  service.store.write(scope, {
+    id, itemId: "llama-drama", type: "Episode", title: "Llama Drama",
+    parentId: "caminandes", parentTitle: "Caminandes", seasonId: "caminandes-season",
+    status: "saved", assetId: "expired-asset", catalogueSaved: true,
+    resumeAt: 27, favorite: true, completed: false, total: media.length, attachmentBytes: picture.length,
+    files: { media: true, artwork: "image/jpeg", images: {}, subtitles: [] },
+  });
+  await service.refreshLists(true);
+  let saved = service.store.find(scope, id);
+  assert.equal(saved.resumeAt, 27);
+  assert.equal(saved.favorite, true);
+  assert.equal(saved.parentDetails.year, 2013);
+  assert.equal(saved.files.images["parent-backdrop"], undefined);
+  assert.ok(saved.files.images.backdrop);
+  assert.ok(saved.presentationRetryAt > Date.now());
+  assert.deepEqual(catalogRequests, ["llama-drama", "caminandes", "caminandes-season"]);
+  assert.deepEqual(assetRequests, [], "repair must not prepare or replace the media");
+  const calls = imageRequests.length;
+  await service.refreshLists(true);
+  assert.equal(imageRequests.length, calls, "failed artwork is backed off");
+  failBackdrop = false;
+  service.store.write(scope, { ...saved, presentationRetryAt: 0 });
+  const attachments = service.attachments.bind(service);
+  service.attachments = async (...args) => {
+    const result = await attachments(...args);
+    const current = service.store.find(scope, id);
+    service.store.write(scope, { ...current, resumeAt: 38, favorite: false });
+    return result;
+  };
+  await service.refreshLists(true);
+  saved = service.store.find(scope, id);
+  assert.equal(saved.resumeAt, 38, "a concurrent checkpoint survives repair");
+  assert.equal(saved.favorite, false);
+  assert.ok(saved.files.images["parent-backdrop"]);
+  assert.deepEqual(await require("node:fs/promises").readFile(join(folder, "media")), media);
+  service.attachments = attachments;
+  await service.setOffline(true);
+  const parentBackdrop = service.snapshot().entries.find((entry) => entry.id === id).parentBackdrop;
+  // A disconnected folder must not invalidate otherwise valid references.
+  await rename(folder, folder + "-unavailable");
+  try {
+    assert.equal((await service.local(new Request(parentBackdrop))).status, 404);
+    assert.ok(service.store.find(scope, id).files.images["parent-backdrop"]);
+  } finally {
+    await rename(folder + "-unavailable", folder);
+  }
+  await rm(join(folder, "parent-backdrop"));
+  const beforeOffline = imageRequests.length;
+  assert.equal((await service.local(new Request(parentBackdrop))).status, 404);
+  let missing = service.store.find(scope, id);
+  assert.equal(missing.files.images["parent-backdrop"], undefined);
+  assert.deepEqual(missing.presentationMissing, ["parent-backdrop"]);
+  assert.equal(imageRequests.length, beforeOffline, "offline requests must not fetch artwork");
+  failBackdrop = true;
+  await service.setOffline(false);
+  await until(() => service.store.find(scope, id).presentationRetryAt > Date.now());
+  await service.listRequest?.done;
+  missing = service.store.find(scope, id);
+  assert.deepEqual(missing.presentationMissing, ["parent-backdrop"]);
+  const afterFailure = imageRequests.length;
+  await service.refreshLists(true);
+  assert.equal(imageRequests.length, afterFailure, "missing files also use retry backoff");
+  failBackdrop = false;
+  service.store.write(scope, { ...missing, presentationRetryAt: 0 });
+  await service.refreshLists(true);
+  const repaired = service.store.find(scope, id);
+  assert.ok(repaired.files.images["parent-backdrop"]);
+  assert.deepEqual(repaired.presentationMissing, []);
+  assert.equal(repaired.attachmentBytes, saved.attachmentBytes, "missing bytes are not counted twice");
+  await rm(join(folder, "parent-backdrop"));
+  const beforeOnline = imageRequests.length;
+  assert.equal((await service.local(new Request(parentBackdrop))).status, 404);
+  await until(() => imageRequests.length > beforeOnline &&
+    Boolean(service.store.find(scope, id).files.images["parent-backdrop"]));
+  await service.listRequest?.done;
+  await service.setOffline(true);
+  await service.stop();
+  reopened = new DesktopDownloads(options);
+  const snapshot = reopened.snapshot().entries[0];
+  assert.ok(snapshot.parentBackdrop);
+  const response = await reopened.local(new Request(snapshot.parentBackdrop));
+  assert.equal(response.status, 200);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), picture);
+  assert.equal(reopened.snapshot().offline, true);
+});
+
+for (const operation of ["remove", "stop", "move"]) {
+  test(`${operation} waits for an in-flight presentation write`, async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "zenstream-repair-drain-"));
+    const service = new DesktopDownloads({
+      directory, upstream: new URL("http://localhost"), changed() {},
+    });
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    t.after(async () => {
+      release();
+      await service.stop();
+      service.store.db.close();
+      await rm(directory, { recursive: true, force: true });
+    });
+    const scope = "fixture";
+    const id = "00000000-0000-4000-8000-000000000010";
+    const folder = service.store.folder(id);
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, "media"), "media");
+    service.profile = { scope };
+    service.authenticated = true;
+    service.store.write(scope, {
+      id, itemId: "movie", type: "Movie", status: "saved", total: 5,
+      files: { media: true, images: {}, subtitles: [] },
+    });
+    service.json = async () => ({ items: [] });
+    service.presentationBundle = async () => ({ items: [{ id: "movie" }], artwork: [] });
+    let started;
+    const writing = new Promise((resolve) => { started = resolve; });
+    service.attachments = async (_folder, entry, _bundle, signal) => {
+      started(signal);
+      // Model a filesystem write that finishes after its cancellation.
+      await gate;
+      await writeFile(join(folder, "backdrop"), "image");
+      return entry.files;
+    };
+    const refreshing = service.refreshLists(true);
+    const signal = await writing;
+    const destination = join(directory, "moved");
+    if (operation === "move") await mkdir(destination);
+    const draining = operation === "remove" ? service.action(id, "remove")
+      : operation === "move" ? service.moveDownloads(destination) : service.stop();
+    assert.equal(signal.aborted, true);
+    let drained = false;
+    void draining.then(() => { drained = true; });
+    await new Promise(setImmediate);
+    assert.equal(drained, false, "cleanup must wait for the write");
+    release();
+    await Promise.all([refreshing, draining]);
+    if (operation === "remove") {
+      assert.equal(service.store.find(scope, id), null);
+      await assert.rejects(stat(folder), { code: "ENOENT" });
+    } else if (operation === "move") {
+      await assert.rejects(stat(folder), { code: "ENOENT" });
+      assert.equal((await stat(join(destination, id, "backdrop"))).size, 5);
+      assert.equal((await stat(join(destination, id, "media"))).size, 5);
+    } else {
+      assert.equal(service.store.find(scope, id).presentationCheckedAt, undefined);
+    }
+  });
+}
+
 test("batch enqueue validates every item before writing and deduplicates existing and repeated items", async (context) => {
   const directory = await mkdtemp(join(tmpdir(), "zenstream-queue-"));
   const address = "http://127.0.0.1:1";
@@ -660,7 +842,7 @@ test("quota, folder persistence, automatic retry and cross-server isolation", as
   };
   const desktop = new DesktopDownloads(settings);
   context.after(async () => {
-    desktop.stop();
+    await desktop.stop();
     server.closeAllConnections();
     server.close();
     desktop.store.db.close();
