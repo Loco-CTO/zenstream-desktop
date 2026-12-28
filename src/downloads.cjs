@@ -9,6 +9,7 @@ const { setTimeout: delay } = require("node:timers/promises");
 const { DownloadStore } = require("./store.cjs");
 const { DesktopAccountTransfer } = require("./account-transfer.cjs");
 const { errorCode } = require("./diagnostics.cjs");
+const { subtitleLabel } = require("./subtitle-language.cjs");
 
 const qualities = ["original", "video-720p", "video-1080p"];
 const seriesCheckInterval = 5 * 60 * 1000;
@@ -368,6 +369,7 @@ class DesktopDownloads {
           subtitles: (files?.media ? (files.subtitles ?? []) : []).map(
             ({ name, ...track }) => ({
               ...track,
+              label: subtitleLabel(track.label, track.language),
               url: mediaUrl(entry.id, name),
             }),
           ),
@@ -1832,7 +1834,10 @@ class DesktopDownloads {
         result.subtitles.push({
           name,
           language,
-          label: text(track.displayTitle) || language,
+          label: subtitleLabel(
+            text(track.displayTitle) || text(track.title) || text(track.name),
+            language,
+          ),
         });
       }
     }
