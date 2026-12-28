@@ -1,6 +1,18 @@
 const { randomUUID } = require("node:crypto");
 const { open, lstat, readFile, realpath, rename, unlink } = require("node:fs/promises");
 const { basename, dirname, isAbsolute, join, relative, sep } = require("node:path");
+const { setTimeout: wait } = require("node:timers/promises");
+
+// Windows may briefly retain executable handles after Desktop exits.
+async function renameDirectory(from, to, { move = rename, delay = wait, retry = process.platform === "win32" } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try { return await move(from, to); }
+    catch (error) {
+      if (!retry || attempt >= 39 || !["EACCES", "EPERM", "EBUSY"].includes(error.code)) throw error;
+      await delay(250);
+    }
+  }
+}
 
 function inside(parent, child) {
   const part = relative(parent, child);
@@ -74,8 +86,8 @@ async function replacement({ installation, transaction, id, protectedPaths }) {
       throw new Error("The update directories are no longer ready for replacement.");
     }
     await save("replacing");
-    await rename(installed, backup);
-    await rename(candidate, installed);
+    await renameDirectory(installed, backup);
+    await renameDirectory(candidate, installed);
     await save("verifying");
   }
 
@@ -86,9 +98,9 @@ async function replacement({ installation, transaction, id, protectedPaths }) {
     if (await directory(backup)) {
       if (await directory(installed)) {
         if (await directory(rejected)) throw new Error("The recovery destination already exists.");
-        await rename(installed, rejected);
+        await renameDirectory(installed, rejected);
       }
-      await rename(backup, installed);
+      await renameDirectory(backup, installed);
     }
     if (!(await directory(installed))) throw new Error("The previous application is unavailable.");
     await save("restored");
@@ -106,4 +118,4 @@ async function replacement({ installation, transaction, id, protectedPaths }) {
   return { candidate, backup, phase: read, replace, restore, confirm };
 }
 
-module.exports = { replacement, writeRecord };
+module.exports = { replacement, writeRecord, renameDirectory };

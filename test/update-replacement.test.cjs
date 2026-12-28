@@ -3,7 +3,33 @@ const { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } = require("n
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
-const { replacement } = require("../src/update-replacement.cjs");
+const { replacement, renameDirectory } = require("../src/update-replacement.cjs");
+
+test("retries transient Windows directory locks and stops on other errors", async () => {
+  let moves = 0;
+  let delays = 0;
+  await renameDirectory("source", "target", {
+    retry: true,
+    move: async () => {
+      if (++moves < 3) throw Object.assign(new Error("locked"), { code: "EPERM" });
+    },
+    delay: async () => { delays++; },
+  });
+  assert.equal(moves, 3);
+  assert.equal(delays, 2);
+  await assert.rejects(renameDirectory("source", "target", {
+    retry: true,
+    move: async () => { throw Object.assign(new Error("missing"), { code: "ENOENT" }); },
+    delay: async () => { throw new Error("must not retry"); },
+  }), { code: "ENOENT" });
+  moves = 0;
+  await assert.rejects(renameDirectory("source", "target", {
+    retry: true,
+    move: async () => { moves++; throw Object.assign(new Error("locked"), { code: "EBUSY" }); },
+    delay: async () => {},
+  }), { code: "EBUSY" });
+  assert.equal(moves, 40);
+});
 
 async function fixture(t) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "zenstream-replacement-")));
