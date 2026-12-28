@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { randomBytes } = require("node:crypto");
-const { mkdir, mkdtemp, open, rm, stat, writeFile } = require("node:fs/promises");
+const { mkdir, mkdtemp, open, rename, rm, stat, writeFile } = require("node:fs/promises");
 const { join } = require("node:path");
 const { tmpdir } = require("node:os");
 const { setTimeout: delay } = require("node:timers/promises");
@@ -431,7 +431,7 @@ test("repairs missing backdrops for saved media after the prepared asset expires
     id, itemId: "llama-drama", type: "Episode", title: "Llama Drama",
     parentId: "caminandes", parentTitle: "Caminandes", seasonId: "caminandes-season",
     status: "saved", assetId: "expired-asset", catalogueSaved: true,
-    resumeAt: 27, favorite: true, completed: false, total: media.length,
+    resumeAt: 27, favorite: true, completed: false, total: media.length, attachmentBytes: picture.length,
     files: { media: true, artwork: "image/jpeg", images: {}, subtitles: [] },
   });
   await service.refreshLists(true);
@@ -462,8 +462,48 @@ test("repairs missing backdrops for saved media after the prepared asset expires
   assert.equal(saved.favorite, false);
   assert.ok(saved.files.images["parent-backdrop"]);
   assert.deepEqual(await require("node:fs/promises").readFile(join(folder, "media")), media);
+  service.attachments = attachments;
   await service.setOffline(true);
-  service.stop();
+  const parentBackdrop = service.snapshot().entries.find((entry) => entry.id === id).parentBackdrop;
+  // A disconnected folder must not invalidate otherwise valid references.
+  await rename(folder, folder + "-unavailable");
+  try {
+    assert.equal((await service.local(new Request(parentBackdrop))).status, 404);
+    assert.ok(service.store.find(scope, id).files.images["parent-backdrop"]);
+  } finally {
+    await rename(folder + "-unavailable", folder);
+  }
+  await rm(join(folder, "parent-backdrop"));
+  const beforeOffline = imageRequests.length;
+  assert.equal((await service.local(new Request(parentBackdrop))).status, 404);
+  let missing = service.store.find(scope, id);
+  assert.equal(missing.files.images["parent-backdrop"], undefined);
+  assert.deepEqual(missing.presentationMissing, ["parent-backdrop"]);
+  assert.equal(imageRequests.length, beforeOffline, "offline requests must not fetch artwork");
+  failBackdrop = true;
+  await service.setOffline(false);
+  await until(() => service.store.find(scope, id).presentationRetryAt > Date.now());
+  await service.listRequest?.done;
+  missing = service.store.find(scope, id);
+  assert.deepEqual(missing.presentationMissing, ["parent-backdrop"]);
+  const afterFailure = imageRequests.length;
+  await service.refreshLists(true);
+  assert.equal(imageRequests.length, afterFailure, "missing files also use retry backoff");
+  failBackdrop = false;
+  service.store.write(scope, { ...missing, presentationRetryAt: 0 });
+  await service.refreshLists(true);
+  const repaired = service.store.find(scope, id);
+  assert.ok(repaired.files.images["parent-backdrop"]);
+  assert.deepEqual(repaired.presentationMissing, []);
+  assert.equal(repaired.attachmentBytes, saved.attachmentBytes, "missing bytes are not counted twice");
+  await rm(join(folder, "parent-backdrop"));
+  const beforeOnline = imageRequests.length;
+  assert.equal((await service.local(new Request(parentBackdrop))).status, 404);
+  await until(() => imageRequests.length > beforeOnline &&
+    Boolean(service.store.find(scope, id).files.images["parent-backdrop"]));
+  await service.listRequest?.done;
+  await service.setOffline(true);
+  await service.stop();
   reopened = new DesktopDownloads(options);
   const snapshot = reopened.snapshot().entries[0];
   assert.ok(snapshot.parentBackdrop);

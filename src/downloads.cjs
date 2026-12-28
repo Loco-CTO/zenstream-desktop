@@ -202,9 +202,39 @@ function needsPresentationRepair(entry) {
   if (!entry.id || !entry.itemId) return false;
   const images = entry.files?.images ?? {};
   const backdrop = images.backdrop || entry.files?.artworkIsBackdrop;
-  return !entry.catalogueSaved || !entry.files?.artwork ||
+  return Boolean(entry.presentationMissing?.length) || !entry.catalogueSaved || !entry.files?.artwork ||
     (entry.type === "Movie" && !backdrop) ||
     (entry.type === "Episode" && (!images["parent-artwork"] || !images["parent-backdrop"]));
+}
+
+const presentationImages = ["backdrop", "parent-artwork", "parent-backdrop", "season-artwork"];
+
+function forgetPresentationFile(files, name) {
+  if (name === "artwork") {
+    delete files.artwork;
+    delete files.artworkIsBackdrop;
+  } else if (presentationImages.includes(name)) {
+    delete files.images[name];
+  }
+}
+
+async function savedAttachmentBytes(folder, files) {
+  const names = [
+    ...(files.artwork ? ["artwork"] : []),
+    ...presentationImages.filter((name) => files.images?.[name]),
+    ...(files.subtitles ?? []).slice(0, 16).map((track) => track.name)
+      .filter((name) => /^sub-\d+\.vtt$/.test(name)),
+  ];
+  const sizes = await Promise.all(names.map(async (name) => {
+    try {
+      const data = await stat(join(folder, name));
+      return data.isFile() ? data.size : 0;
+    } catch (error) {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return 0;
+      throw error;
+    }
+  }));
+  return sizes.reduce((total, size) => total + size, 0);
 }
 
 class CapacityError extends Error {}
@@ -745,14 +775,24 @@ class DesktopDownloads {
             || context.libraryName;
           // Use a copy so checkpoints written during artwork requests are retained.
           const repair = { ...entry, ...context };
+          const folder = this.store.folder(entry.id, entry.root);
+          if (entry.presentationMissing?.length) {
+            // Missing files were included in the old byte count.
+            repair.attachmentBytes = await savedAttachmentBytes(folder, entry.files ?? {});
+          }
           const files = await this.attachments(
-            this.store.folder(entry.id, entry.root), repair, bundle, signal,
+            folder, repair, bundle, signal,
             entry.total, entry.total, true,
           );
           const current = this.store.find(scope, entry.id);
           if (valid() && !this.moving && current?.status === "saved" &&
               current.root === entry.root && current.assetId === entry.assetId) {
-            const missing = bundle.artwork.some(({ itemId, type }) => {
+            const newlyMissing = (current.presentationMissing ?? [])
+              .filter((name) => !(entry.presentationMissing ?? []).includes(name));
+            for (const name of newlyMissing) forgetPresentationFile(files, name);
+            const missingFiles = (current.presentationMissing ?? [])
+              .filter((name) => name === "artwork" ? !files.artwork : !files.images?.[name]);
+            const missing = missingFiles.length || bundle.artwork.some(({ itemId, type }) => {
               if (itemId === repair.itemId)
                 return type === "Primary" ? !files.artwork : !(files.images?.backdrop || files.artworkIsBackdrop);
               if (itemId === repair.parentId)
@@ -762,8 +802,10 @@ class DesktopDownloads {
             const now = Date.now();
             this.store.write(scope, { ...current, ...context, files, attachmentBytes: repair.attachmentBytes,
               following: current.following, favorite: current.favorite,
+              presentationMissing: missingFiles,
               presentationCheckedAt: now,
-              presentationRetryAt: now + (missing ? 300_000 : 86_400_000) });
+              presentationRetryAt: newlyMissing.length ? 0 : now + (missing ? 300_000 : 86_400_000) });
+            if (newlyMissing.length) this.refreshAgain = true;
           }
         } catch {
           const current = this.store.find(scope, entry.id);
@@ -2148,6 +2190,26 @@ class DesktopDownloads {
     }
   }
 
+  async noteMissingPresentation(scope, entry, file, mime) {
+    if (entry.status !== "saved" ||
+        (file !== "artwork" && !presentationImages.includes(file))) return;
+    // An unavailable download folder may be a disconnected drive. Preserve its
+    // references until the folder can be verified.
+    const folder = this.store.folder(entry.id, entry.root);
+    if (!(await stat(folder).catch(() => null))?.isDirectory()) return;
+    const current = this.store.find(scope, entry.id);
+    if (this.stopped || this.handoverPending || this.profile?.scope !== scope ||
+        current?.status !== "saved" || current.root !== entry.root ||
+        current.presentationCheckedAt !== entry.presentationCheckedAt ||
+        (file === "artwork" ? current.files?.artwork : current.files?.images?.[file]) !== mime) return;
+    const files = { ...current.files, images: { ...current.files?.images } };
+    forgetPresentationFile(files, file);
+    const missing = [...new Set([...(current.presentationMissing ?? []), file])];
+    this.store.write(scope, { ...current, files, presentationMissing: missing, presentationRetryAt: 0 });
+    this.emit();
+    if (this.authenticated && !this.offline && !this.moving) void this.refreshLists(true);
+  }
+
   async localResponse(request) {
     if (this.handoverPending) return new Response(null, { status: 404 });
     const url = new URL(request.url);
@@ -2219,6 +2281,7 @@ class DesktopDownloads {
       }
     }
     if (!data?.isFile() || damaged) {
+      if (!data) await this.noteMissingPresentation(scope, entry, file, mime);
       // Offer Retry for a missing or truncated download, but leave a disconnected drive alone.
       if (
         file === "media" &&
