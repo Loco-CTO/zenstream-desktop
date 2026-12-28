@@ -867,6 +867,7 @@ class DesktopDownloads {
   }
 
   async enqueue(selection) {
+    if (this.deletingAll) throw new Error("Downloads are being removed.");
     if (this.handoverPending) throw new Error("Account handover is pending.");
     const items = Array.isArray(selection) ? selection : [selection];
     if (!this.authenticated) await this.probe();
@@ -1001,6 +1002,7 @@ class DesktopDownloads {
   }
 
   saveSeriesEpisodes(scope, follow, episodes, isNew, signal) {
+    if (this.deletingAll) return;
     signal.throwIfAborted();
     if (this.accountTransfer.stagedScope(scope)) return;
     if (
@@ -1055,6 +1057,7 @@ class DesktopDownloads {
   }
 
   async followSeries(id, enabled) {
+    if (this.deletingAll) throw new Error("Downloads are being removed.");
     if (this.handoverPending) throw new Error("Account handover is pending.");
     if (
       typeof id !== "string" ||
@@ -1136,6 +1139,29 @@ class DesktopDownloads {
       }
     } finally {
       this.refreshingSeries = false;
+    }
+  }
+
+  async removeAll(accountId) {
+    const scope = this.profile?.scope;
+    if (!scope || this.profile.accountId !== accountId || this.handoverPending ||
+        this.moving || this.deletingAll || this.accountTransfer.stagedScope(scope))
+      throw new Error("Downloads are unavailable for removal.");
+    this.deletingAll = true;
+    this.stopLocalStreams();
+    try {
+      for (const entry of this.store.list(scope)) {
+        if (this.profile?.scope !== scope || this.handoverPending)
+          throw new Error("The active account changed.");
+        await this.action(entry.id, "remove");
+      }
+      if (this.profile?.scope !== scope || this.handoverPending)
+        throw new Error("The active account changed.");
+      this.store.set("series-follows:" + scope, []);
+    } finally {
+      this.deletingAll = false;
+      this.emit();
+      this.pump();
     }
   }
 
@@ -1352,7 +1378,7 @@ class DesktopDownloads {
   }
 
   pump() {
-    if (this.moving || this.handoverPending) return;
+    if (this.moving || this.handoverPending || this.deletingAll) return;
     if (this.stopped || this.offline || !this.authenticated || !this.profile)
       return;
 
