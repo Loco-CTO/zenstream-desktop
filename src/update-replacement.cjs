@@ -50,7 +50,7 @@ async function writeRecord(path, value) {
 
 // All renames stay on the installation volume. The previous tree is retained
 // until the caller has checked the new application and committed its Windows registration.
-async function replacement({ installation, transaction, id, protectedPaths }) {
+async function replacement({ installation, transaction, id, protectedPaths, onStep = () => {} }) {
   if (!/^[a-f0-9]{32}$/.test(id)) throw new Error("Invalid update transaction ID.");
   const parent = await realpath(dirname(installation));
   const installed = join(parent, basename(installation));
@@ -85,9 +85,13 @@ async function replacement({ installation, transaction, id, protectedPaths }) {
         (await directory(rejected))) {
       throw new Error("The update directories are no longer ready for replacement.");
     }
+    onStep("write-replacement-journal");
     await save("replacing");
+    onStep("move-previous");
     await renameDirectory(installed, backup);
+    onStep("move-candidate");
     await renameDirectory(candidate, installed);
+    onStep("write-replacement-journal");
     await save("verifying");
   }
 

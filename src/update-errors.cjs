@@ -2,6 +2,7 @@ const operations = new Set([
   "check", "download", "handoff", "validate-install-location", "verify-manifest",
   "verify-installer", "extract-application", "verify-payload", "verify-worker",
   "stage-application-binaries", "wait-for-desktop-exit", "replace-binaries",
+  "verify-candidate", "verify-installed", "write-replacement-journal", "move-previous", "move-candidate",
   "start-replacement", "confirm-registration", "restore",
 ]);
 
@@ -26,7 +27,7 @@ function updateFailure(operation, error) {
   else if (op === "extract-application") reason = "extraction";
   else if (op === "start-replacement") reason = "startup";
   else if (op === "confirm-registration") reason = "registration";
-  else if (op === "replace-binaries" || op === "restore") reason = "replacement";
+  else if (["replace-binaries", "write-replacement-journal", "move-previous", "move-candidate", "restore"].includes(op)) reason = "replacement";
   return { operation: op, reason, ...(code ? { code } : {}) };
 }
 

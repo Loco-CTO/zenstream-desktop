@@ -54,7 +54,10 @@ async function fixture(t) {
 
 test("requires confirmation after exchanging application binaries", async (t) => {
   const { options, attempt, profile } = await fixture(t);
-  await attempt.replace();
+  const steps = [];
+  const observed = await replacement({ ...options, onStep: (step) => steps.push(step) });
+  await observed.replace();
+  assert.deepEqual(steps, ["write-replacement-journal", "move-previous", "move-candidate", "write-replacement-journal"]);
   assert.equal(await attempt.phase(), "verifying");
   assert.equal(await readFile(join(options.installation, "version"), "utf8"), "candidate");
   assert.equal(await readFile(join(attempt.backup, "version"), "utf8"), "previous");

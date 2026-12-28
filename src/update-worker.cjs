@@ -17,6 +17,7 @@ const { verifyUpdateManifest, verifyInstallerFile } = require("./update-verifica
 const { copyWorker, verifyTree } = require("./update-integrity.cjs");
 const { extractInstaller } = require("./update-extract.cjs");
 const { updateFailure } = require("./update-errors.cjs");
+const { readInstalledPolicy } = require("./update-installed-policy.cjs");
 
 const name = "Updater.exe";
 const idPattern = /^[a-f0-9]{32}$/;
@@ -221,7 +222,7 @@ async function worker(app, id) {
   let operation = "validate-install-location";
   try {
     attempt = await replacement({ installation: task.installation, transaction: directory, id,
-      protectedPaths: [profile, ...task.roots] });
+      protectedPaths: [profile, ...task.roots], onStep: (step) => { operation = step; } });
     const prior = await attempt.phase();
     if (prior === "verified" || prior === "restored") {
       await windows.setVersion(prior === "verified" ? task.expected.version : task.expected.installedVersion);
@@ -244,12 +245,12 @@ async function worker(app, id) {
     }
     const packages = join(directory, "package");
     const installer = join(packages, descriptor.name);
-    const installedPackage = await read(join(task.installation, "resources", "app.asar", "package.json"));
-    windows.publisherPolicy(installedPackage.signedSetup, descriptor);
+    const signedInstallation = await readInstalledPolicy(task.installation, directory);
+    windows.publisherPolicy(signedInstallation, descriptor);
     operation = "verify-installer";
     await verifyInstallerFile(installer, descriptor);
     if (descriptor.publisherRequired) {
-      await windows.verifyPublisher(installedPackage.signedSetup ? join(task.installation, task.executable) : installer, installer);
+      await windows.verifyPublisher(signedInstallation ? join(task.installation, task.executable) : installer, installer);
     }
     const previousStage = await optional(join(directory, "worker.json"));
     const payload = join(packages, "app-payload");
@@ -272,9 +273,10 @@ async function worker(app, id) {
       return command?.install === true && (await ownership.owner(active)) === id && !ownership.alive(task.pid);
     }, 45000, "Desktop did not close for the update.");
     transition("installing");
-    operation = "replace-binaries";
+    operation = "verify-candidate";
     await verifyTree(attempt.candidate, descriptor.payloadSha512);
     await attempt.replace();
+    operation = "verify-installed";
     await verifyTree(task.installation, descriptor.payloadSha512);
     transition("restarting");
     operation = "start-replacement";
