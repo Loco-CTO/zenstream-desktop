@@ -311,9 +311,11 @@ class DesktopDownloads {
     this.moving = true;
     try {
       this.emit();
+      const lists = this.listRequest;
+      lists?.controller.abort();
       const jobs = [this.running, this.preparing].filter(Boolean);
       for (const job of jobs) job.controller.abort();
-      await Promise.all(jobs.map((job) => job.promise));
+      await Promise.all([lists?.done, ...jobs.map((job) => job.promise)]);
       return await require("./download-folder.cjs").relocate(this, folder);
     } finally {
       this.moving = false;
@@ -475,6 +477,11 @@ class DesktopDownloads {
     this.handoverController.abort();
     this.stopActive();
     this.stopLocalStreams();
+    // A cancelled presentation repair can still have a filesystem write in
+    // flight. Callers disposing the store or its files must wait for it.
+    return Promise.allSettled([
+      this.listRequest?.done, this.running?.promise, this.preparing?.promise,
+    ]);
   }
 
   beginSignInHandover() {
@@ -675,7 +682,7 @@ class DesktopDownloads {
   // Scope the projection to the server, origin and user. Never store share tokens.
   async refreshLists(force = false) {
     const scope = this.profile?.scope;
-    if (!scope || !this.authenticated || this.offline || this.stopped) return;
+    if (!scope || !this.authenticated || this.offline || this.stopped || this.moving) return;
     const key = "lists:" + scope;
     const old = this.store.get(key, null);
     if (!force && Date.now() - old?.updated < 120000) return;
@@ -686,7 +693,9 @@ class DesktopDownloads {
     const entries = this.store.list(scope).filter(e => e.status === "saved");
     if (!entries.length) return;
     const controller = new AbortController();
-    this.listRequest = { controller, scope };
+    let complete;
+    const done = new Promise((resolve) => { complete = resolve; });
+    this.listRequest = { controller, scope, done };
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]);
     const allowed = new Set(entries.flatMap(e => [e.itemId, e.parentId, e.artistId]).filter(Boolean));
     const valid = () => !signal.aborted && !this.stopped && this.authenticated &&
@@ -786,6 +795,7 @@ class DesktopDownloads {
       // Preserve the previous complete playlist set on partial reads.
     } finally {
       this.listRequest = null;
+      complete();
       if (valid()) this.emit();
       if (this.refreshAgain) {
         this.refreshAgain = false;
@@ -1290,10 +1300,12 @@ class DesktopDownloads {
       }
       this.store.delete(scope, id, setting);
       const job = [this.running, this.preparing].find((job) => job?.id === id);
-      if (job) {
-        job.controller.abort();
-        await job.promise;
-      }
+      // Repairs use the same folder as the saved media. Cancel and drain the
+      // list refresh before removing it, including any in-flight image writes.
+      const lists = entry.status === "saved" ? this.listRequest : null;
+      lists?.controller.abort();
+      job?.controller.abort();
+      await Promise.all([job?.promise, lists?.done]);
       await rm(this.store.folder(id, entry.root), {
         recursive: true,
         force: true,
@@ -1334,7 +1346,9 @@ class DesktopDownloads {
     this.reconnectIssue = null;
     this.store.set(this.modeKey, true);
     this.onOffline();
+    const lists = this.listRequest;
     this.stopActive();
+    await lists?.done;
     this.emit();
   }
 

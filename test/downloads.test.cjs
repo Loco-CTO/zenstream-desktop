@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { randomBytes } = require("node:crypto");
-const { mkdir, mkdtemp, open, rm, writeFile } = require("node:fs/promises");
+const { mkdir, mkdtemp, open, rm, stat, writeFile } = require("node:fs/promises");
 const { join } = require("node:path");
 const { tmpdir } = require("node:os");
 const { setTimeout: delay } = require("node:timers/promises");
@@ -411,8 +411,8 @@ test("repairs missing backdrops for saved media after the prepared asset expires
   const service = new DesktopDownloads(options);
   let reopened;
   t.after(async () => {
-    service.stop();
-    reopened?.stop();
+    await service.stop();
+    await reopened?.stop();
     server.closeAllConnections();
     server.close();
     service.store.db.close();
@@ -472,6 +472,68 @@ test("repairs missing backdrops for saved media after the prepared asset expires
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), picture);
   assert.equal(reopened.snapshot().offline, true);
 });
+
+for (const operation of ["remove", "stop", "move"]) {
+  test(`${operation} waits for an in-flight presentation write`, async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "zenstream-repair-drain-"));
+    const service = new DesktopDownloads({
+      directory, upstream: new URL("http://localhost"), changed() {},
+    });
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    t.after(async () => {
+      release();
+      await service.stop();
+      service.store.db.close();
+      await rm(directory, { recursive: true, force: true });
+    });
+    const scope = "fixture";
+    const id = "00000000-0000-4000-8000-000000000010";
+    const folder = service.store.folder(id);
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, "media"), "media");
+    service.profile = { scope };
+    service.authenticated = true;
+    service.store.write(scope, {
+      id, itemId: "movie", type: "Movie", status: "saved", total: 5,
+      files: { media: true, images: {}, subtitles: [] },
+    });
+    service.json = async () => ({ items: [] });
+    service.presentationBundle = async () => ({ items: [{ id: "movie" }], artwork: [] });
+    let started;
+    const writing = new Promise((resolve) => { started = resolve; });
+    service.attachments = async (_folder, entry, _bundle, signal) => {
+      started(signal);
+      // Model a filesystem write that finishes after its cancellation.
+      await gate;
+      await writeFile(join(folder, "backdrop"), "image");
+      return entry.files;
+    };
+    const refreshing = service.refreshLists(true);
+    const signal = await writing;
+    const destination = join(directory, "moved");
+    if (operation === "move") await mkdir(destination);
+    const draining = operation === "remove" ? service.action(id, "remove")
+      : operation === "move" ? service.moveDownloads(destination) : service.stop();
+    assert.equal(signal.aborted, true);
+    let drained = false;
+    void draining.then(() => { drained = true; });
+    await new Promise(setImmediate);
+    assert.equal(drained, false, "cleanup must wait for the write");
+    release();
+    await Promise.all([refreshing, draining]);
+    if (operation === "remove") {
+      assert.equal(service.store.find(scope, id), null);
+      await assert.rejects(stat(folder), { code: "ENOENT" });
+    } else if (operation === "move") {
+      await assert.rejects(stat(folder), { code: "ENOENT" });
+      assert.equal((await stat(join(destination, id, "backdrop"))).size, 5);
+      assert.equal((await stat(join(destination, id, "media"))).size, 5);
+    } else {
+      assert.equal(service.store.find(scope, id).presentationCheckedAt, undefined);
+    }
+  });
+}
 
 test("batch enqueue validates every item before writing and deduplicates existing and repeated items", async (context) => {
   const directory = await mkdtemp(join(tmpdir(), "zenstream-queue-"));
@@ -729,7 +791,7 @@ test("quota, folder persistence, automatic retry and cross-server isolation", as
   };
   const desktop = new DesktopDownloads(settings);
   context.after(async () => {
-    desktop.stop();
+    await desktop.stop();
     server.closeAllConnections();
     server.close();
     desktop.store.db.close();
