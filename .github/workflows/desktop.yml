@@ -197,3 +197,14 @@ jobs:
           if [[ "$TAG" == *-rc.* ]]; then flags+=(--prerelease); fi
           gh release create "$TAG" --draft --target "$GITHUB_SHA" "${flags[@]}" \
             --title "ZenStream Desktop $TAG" --notes "Web $WEB ($SHA). Desktop $GITHUB_SHA. [Downloads and release notes](https://zenstream.dev/download/desktop/#$TAG) | [Documentation](https://zenstream.dev/docs/desktop/)" files/*
+
+  dependency-compatibility:
+    name: Dependency compatibility
+    needs: [dependencies]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful validation
+        env:
+          RESULT: ${{ needs.dependencies.result }}
+        run: test "$RESULT" = success
