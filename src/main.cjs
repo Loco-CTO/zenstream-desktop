@@ -229,6 +229,10 @@ function installBridge() {
     enqueue: (item) => service?.enqueue(item),
     followSeries: (id, enabled) => service?.followSeries(id, enabled),
     action: (id, action) => service?.action(id, action),
+    removeAll: (accountId) => {
+      if (switching || folderPending || !service) throw new Error("Downloads are unavailable.");
+      return service.removeAll(accountId);
+    },
     checkpoint: (id, position, duration, complete) =>
       service?.checkpoint(id, position, duration, complete),
     settings: (quality) => service?.updateQuality(quality),

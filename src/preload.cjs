@@ -60,6 +60,7 @@ contextBridge.exposeInMainWorld("zenstreamDesktop", {
   followSeries: (id, enabled) =>
     ipcRenderer.invoke("downloads:followSeries", id, enabled),
   action: (id, action) => ipcRenderer.invoke("downloads:action", id, action),
+  removeAll: (accountId) => ipcRenderer.invoke("downloads:removeAll", accountId),
   checkpoint: (id, position, duration, complete) =>
     ipcRenderer.invoke(
       "downloads:checkpoint",
