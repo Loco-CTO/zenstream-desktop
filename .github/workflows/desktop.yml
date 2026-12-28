@@ -197,7 +197,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         if: matrix.build.target == 'v1.13.0-rc.6'
         with:
-          node-version: 24
+          node-version-file: .node-version
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: matrix.build.target == 'v1.13.0-rc.6' && matrix.qualification != 'migration'
         with:
@@ -210,6 +210,9 @@ jobs:
         with:
           version: 11.10.0
           package_json_file: web/package.json
+      - name: Set up npm
+        if: matrix.build.target == 'v1.13.0-rc.6' && matrix.qualification != 'migration'
+        run: npm install --global npm@11.8.0
       - name: Install qualification dependencies
         if: matrix.build.target == 'v1.13.0-rc.6' && matrix.qualification != 'migration'
         shell: pwsh
