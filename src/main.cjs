@@ -226,12 +226,6 @@ function installBridge() {
       }
     },
     snapshot: () => service?.snapshot() ?? disconnectedSnapshot,
-    stageAccountTransfer: async (operationId) => {
-      const currentService = service;
-      if (!currentService || switching || folderPending || !currentService.profile)
-        throw new Error("Sign in online to stage the account transfer.");
-      return currentService.accountTransfer.stage(operationId);
-    },
     enqueue: (item) => service?.enqueue(item),
     followSeries: (id, enabled) => service?.followSeries(id, enabled),
     action: (id, action) => service?.action(id, action),
