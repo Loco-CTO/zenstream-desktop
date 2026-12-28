@@ -58,6 +58,10 @@ const manifest = {
   expiresAt: "2027-01-01T00:00:00Z",
   installer: {
     name,
+    layout: "staged-nsis-v2",
+    payloadSha512: "a".repeat(128),
+    workerSha512: "b".repeat(128),
+    publisherRequired: false,
     url: base + "v1.13.0-rc.2/" + name,
     bytes: fixture.length,
     sha512: createHash("sha512").update(fixture).digest("hex"),
@@ -86,6 +90,13 @@ test("release signer verifies provenance and signs a same-build installer with t
     JSON.stringify(build),
   );
   await writeFile(join(directory, name), fixture);
+  const integrityPath = join(directory, `update-integrity-${manifest.version}-x64.json`);
+  const integrity = {
+    schema: 1, version: manifest.version, arch: "x64", bytes: fixture.length,
+    sha512: manifest.installer.sha512, payloadSha512: manifest.installer.payloadSha512,
+    workerSha512: manifest.installer.workerSha512, publisherRequired: false,
+  };
+  await writeFile(integrityPath, JSON.stringify(integrity));
   const hash = createHash("sha512").update(fixture).digest("base64");
   await writeFile(
     join(directory, "latest.yml"),
@@ -118,6 +129,8 @@ test("release signer verifies provenance and signs a same-build installer with t
     expected,
   );
   await verifyInstallerFile(join(directory, name), verified);
+  assert.equal(verified.payloadSha512, integrity.payloadSha512);
+  assert.equal(verified.workerSha512, integrity.workerSha512);
 });
 
 test("an interrupted download removes the partial installer", async (t) => {
@@ -207,6 +220,17 @@ test("tampered metadata and untrusted keys fail closed", () => {
     () => verifyUpdateManifest(bytes, signature, trust, expected),
     /signature/,
   );
+});
+
+test("legacy and incomplete payload descriptors cannot fall back to publisher checks", () => {
+  assert.throws(() => validate({ ...manifest, installer: {
+    ...manifest.installer, layout: "staged-nsis-v1",
+  } }), { code: "MANUAL_MIGRATION" });
+  for (const field of ["payloadSha512", "workerSha512", "publisherRequired"]) {
+    const installer = { ...manifest.installer };
+    delete installer[field];
+    assert.throws(() => validate({ ...manifest, installer }), /descriptor/);
+  }
 });
 
 test("verify the staged bytes before accepting an installer", async (t) => {

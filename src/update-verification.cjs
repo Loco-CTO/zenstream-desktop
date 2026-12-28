@@ -70,7 +70,7 @@ function selectUpdateRelease(releases, { channel, installedVersion, arch }) {
   return selected;
 }
 
-function verifyUpdateManifest(bytes, signature, trust, expected) {
+function validateUpdateManifest(bytes, signature, trust, expected) {
   if (
     !Buffer.isBuffer(bytes) ||
     bytes.length > maxManifestBytes ||
@@ -132,6 +132,11 @@ function verifyUpdateManifest(bytes, signature, trust, expected) {
     throw new Error("Update manifest has expired.");
   const name = `ZenStream-Setup-${manifest.version}-${manifest.arch}.exe`;
   const url = `${releaseBase}v${manifest.version}/${name}`;
+  if (manifest.installer?.layout !== "staged-nsis-v2") {
+    const error = new Error("This release requires a manual in-place installation.");
+    error.code = "MANUAL_MIGRATION";
+    throw error;
+  }
   if (
     manifest.installer?.name !== name ||
     manifest.installer.url !== url ||
@@ -139,12 +144,24 @@ function verifyUpdateManifest(bytes, signature, trust, expected) {
     manifest.installer.bytes <= 0 ||
     manifest.installer.bytes > maxInstallerBytes ||
     typeof manifest.installer.sha512 !== "string" ||
-    !/^[a-f0-9]{128}$/.test(manifest.installer.sha512)
+    !/^[a-f0-9]{128}$/.test(manifest.installer.sha512) ||
+    ![manifest.installer.payloadSha512, manifest.installer.workerSha512]
+      .every((digest) => typeof digest === "string" && /^[a-f0-9]{128}$/.test(digest)) ||
+    typeof manifest.installer.publisherRequired !== "boolean"
   )
     throw new Error("Invalid update installer descriptor.");
 
   return Object.freeze({ ...manifest.installer, version: manifest.version,
     webCommit: manifest.webCommit, webVersion: manifest.webVersion });
+}
+
+function verifyUpdateManifest(bytes, signature, trust, expected) {
+  try {
+    return validateUpdateManifest(bytes, signature, trust, expected);
+  } catch (error) {
+    error.code ??= "UPDATE_INTEGRITY";
+    throw error;
+  }
 }
 
 async function verifyInstallerFile(path, descriptor) {
@@ -153,14 +170,14 @@ async function verifyInstallerFile(path, descriptor) {
   for await (const chunk of createReadStream(path)) {
     size += chunk.length;
     if (size > descriptor.bytes)
-      throw new Error("Update installer length is invalid.");
+      throw Object.assign(new Error("Update installer length is invalid."), { code: "UPDATE_INTEGRITY" });
     hash.update(chunk);
   }
   if (
     size !== descriptor.bytes ||
     !timingSafeEqual(hash.digest(), Buffer.from(descriptor.sha512, "hex"))
   )
-    throw new Error("Update installer verification failed.");
+    throw Object.assign(new Error("Update installer verification failed."), { code: "UPDATE_INTEGRITY" });
 }
 
 module.exports = {
