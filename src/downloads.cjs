@@ -168,6 +168,45 @@ function catalogueContext(entry, bundle) {
   };
 }
 
+// Match the offline bundle's policy for artwork. Persist only same-origin
+// catalog image routes and their public version/language parameters.
+function catalogueArtwork(items) {
+  const result = [];
+  for (const item of items) {
+    for (const type of ["Primary", "Backdrop"]) {
+      const image = item.metadata?.images?.[type];
+      if (!image || typeof image !== "object" || ["deezer", "utaitedb"].includes(image.provider))
+        continue;
+      let original;
+      try { original = new URL(image.url || "", "https://catalog.invalid"); }
+      catch { continue; }
+      if (!image.url || /^artist-[a-f0-9]{64}$/.test(original.searchParams.get("v") ?? ""))
+        continue;
+      const query = new URLSearchParams();
+      for (const key of ["language", "v"]) {
+        const value = original.searchParams.get(key);
+        if (value) query.set(key, value);
+      }
+      query.set("w", type === "Backdrop" ? "1280" : "320");
+      result.push({
+        itemId: item.id,
+        type,
+        url: "/api/catalog/items/" + encodeURIComponent(item.id) + "/images/" + type + "?" + query,
+      });
+    }
+  }
+  return result;
+}
+
+function needsPresentationRepair(entry) {
+  if (!entry.id || !entry.itemId) return false;
+  const images = entry.files?.images ?? {};
+  const backdrop = images.backdrop || entry.files?.artworkIsBackdrop;
+  return !entry.catalogueSaved || !entry.files?.artwork ||
+    (entry.type === "Movie" && !backdrop) ||
+    (entry.type === "Episode" && (!images["parent-artwork"] || !images["parent-backdrop"]));
+}
+
 class CapacityError extends Error {}
 
 function available(folder) {
@@ -609,6 +648,30 @@ class DesktopDownloads {
     return response.json();
   }
 
+  async presentationBundle(entry, signal) {
+    const get = (id) => this.json("/api/catalog/items/" + encodeURIComponent(id), signal);
+    const item = await get(entry.itemId);
+    const type = { Movie: "movie", Episode: "episode", Audio: "track" }[entry.type];
+    if (!type || item?.id !== entry.itemId || item.type !== type)
+      throw new Error("The saved title could not be verified.");
+    const items = [item];
+    const related = entry.type === "Episode"
+      ? [[item.seriesId || entry.parentId, "series"], [item.seasonId || entry.seasonId, "season"]]
+      : entry.type === "Audio"
+        ? [[item.albumId || entry.parentId, "release"]]
+        : [];
+    for (const [id, expectedType] of related) {
+      if (!id || id === item.id || items.some((value) => value.id === id)) continue;
+      try {
+        const value = await get(id);
+        if (value?.id === id && value.type === expectedType) items.push(value);
+      } catch (error) {
+        if (!(error instanceof HttpError) || error.status !== 404) throw error;
+      }
+    }
+    return { items, artwork: catalogueArtwork(items) };
+  }
+
   // Scope the projection to the server, origin and user. Never store share tokens.
   async refreshLists(force = false) {
     const scope = this.profile?.scope;
@@ -656,16 +719,19 @@ class DesktopDownloads {
       }
       if (!valid()) return;
       this.store.set(key, next);
-      // Repair older saved rows without touching their media or playback progress.
-      for (const entry of entries.filter((item) => !item.catalogueSaved && item.type === "Episode").slice(0, 3)) {
+      // Repair incomplete presentation data from the authenticated catalog. A
+      // prepared asset can expire after the download, so it cannot be the
+      // only way to recover artwork for an existing local file.
+      const due = entries
+        .filter((item) => needsPresentationRepair(item) && !(item.presentationRetryAt > Date.now()))
+        .sort((a, b) => (a.presentationCheckedAt ?? 0) - (b.presentationCheckedAt ?? 0))
+        .slice(0, 3);
+      for (const entry of due) {
         if (!valid() || this.moving) break;
         try {
-          const bundle = entry.assetId
-            ? await this.json("/api/offline/assets/" + encodeURIComponent(entry.assetId) + "/bundle", signal)
-            : null;
+          const bundle = await this.presentationBundle(entry, signal);
           if (!bundle || !valid() || this.moving) continue;
           const context = catalogueContext(entry, bundle);
-          if (!context.catalogueSaved) continue;
           context.libraryName = next.libraries?.find((library) => library.id === context.libraryId)?.name
             || context.libraryName;
           // Use a copy so checkpoints written during artwork requests are retained.
@@ -675,12 +741,28 @@ class DesktopDownloads {
             entry.total, entry.total, true,
           );
           const current = this.store.find(scope, entry.id);
-          if (valid() && current?.status === "saved" && current.root === entry.root && current.assetId === entry.assetId) {
+          if (valid() && !this.moving && current?.status === "saved" &&
+              current.root === entry.root && current.assetId === entry.assetId) {
+            const missing = bundle.artwork.some(({ itemId, type }) => {
+              if (itemId === repair.itemId)
+                return type === "Primary" ? !files.artwork : !(files.images?.backdrop || files.artworkIsBackdrop);
+              if (itemId === repair.parentId)
+                return type === "Primary" ? !files.images?.["parent-artwork"] : !files.images?.["parent-backdrop"];
+              return itemId === repair.seasonId && type === "Primary" && !files.images?.["season-artwork"];
+            });
+            const now = Date.now();
             this.store.write(scope, { ...current, ...context, files, attachmentBytes: repair.attachmentBytes,
-              following: current.following, favorite: current.favorite });
+              following: current.following, favorite: current.favorite,
+              presentationCheckedAt: now,
+              presentationRetryAt: now + (missing ? 300_000 : 86_400_000) });
           }
         } catch {
-          // Legacy servers can expire prepared assets. Keep their complete local media.
+          const current = this.store.find(scope, entry.id);
+          if (valid() && !this.moving && current?.status === "saved" &&
+              current.root === entry.root && current.assetId === entry.assetId) {
+            const now = Date.now();
+            this.store.write(scope, { ...current, presentationCheckedAt: now, presentationRetryAt: now + 300_000 });
+          }
         }
       }
       if (entries.some(e => e.type === "Audio")) {
@@ -1801,7 +1883,7 @@ class DesktopDownloads {
       (bundle.artwork ?? []).find(
         (x) => x.itemId === entry.itemId && x.type === "Backdrop",
       );
-    if (!artworkOnly && image?.url) {
+    if ((!artworkOnly || !result.artwork) && image?.url) {
       result.artwork = await save(
         image.url,
         "artwork",

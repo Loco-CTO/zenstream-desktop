@@ -393,6 +393,86 @@ test("a single episode retains library, series, season and separate saved artwor
   }
 });
 
+test("repairs missing backdrops for saved media after the prepared asset expires", async (t) => {
+  const picture = Buffer.from("backdrop fixture");
+  let failBackdrop = true;
+  const { server, catalogRequests, imageRequests, assetRequests } = previewServer({
+    video: randomBytes(128),
+    artwork: picture,
+    imageStatus: (id, type) =>
+      failBackdrop && id === "caminandes" && type === "Backdrop" ? 503 : 200,
+  });
+  const origin = await listen(server);
+  const directory = await mkdtemp(join(tmpdir(), "zenstream-artwork-repair-"));
+  const options = {
+    upstream: new URL(origin), origin, directory, changed() {},
+    cookies: { get: async () => [{ name: "zenstream-session", value: "preview-only" }] },
+  };
+  const service = new DesktopDownloads(options);
+  let reopened;
+  t.after(async () => {
+    service.stop();
+    reopened?.stop();
+    server.closeAllConnections();
+    server.close();
+    service.store.db.close();
+    reopened?.store.db.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await service.probe();
+  const scope = service.profile.scope;
+  const id = "00000000-0000-4000-8000-000000000009";
+  const folder = service.store.folder(id);
+  const media = Buffer.from("saved local media");
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, "media"), media);
+  await writeFile(join(folder, "artwork"), picture);
+  service.store.write(scope, {
+    id, itemId: "llama-drama", type: "Episode", title: "Llama Drama",
+    parentId: "caminandes", parentTitle: "Caminandes", seasonId: "caminandes-season",
+    status: "saved", assetId: "expired-asset", catalogueSaved: true,
+    resumeAt: 27, favorite: true, completed: false, total: media.length,
+    files: { media: true, artwork: "image/jpeg", images: {}, subtitles: [] },
+  });
+  await service.refreshLists(true);
+  let saved = service.store.find(scope, id);
+  assert.equal(saved.resumeAt, 27);
+  assert.equal(saved.favorite, true);
+  assert.equal(saved.parentDetails.year, 2013);
+  assert.equal(saved.files.images["parent-backdrop"], undefined);
+  assert.ok(saved.files.images.backdrop);
+  assert.ok(saved.presentationRetryAt > Date.now());
+  assert.deepEqual(catalogRequests, ["llama-drama", "caminandes", "caminandes-season"]);
+  assert.deepEqual(assetRequests, [], "repair must not prepare or replace the media");
+  const calls = imageRequests.length;
+  await service.refreshLists(true);
+  assert.equal(imageRequests.length, calls, "failed artwork is backed off");
+  failBackdrop = false;
+  service.store.write(scope, { ...saved, presentationRetryAt: 0 });
+  const attachments = service.attachments.bind(service);
+  service.attachments = async (...args) => {
+    const result = await attachments(...args);
+    const current = service.store.find(scope, id);
+    service.store.write(scope, { ...current, resumeAt: 38, favorite: false });
+    return result;
+  };
+  await service.refreshLists(true);
+  saved = service.store.find(scope, id);
+  assert.equal(saved.resumeAt, 38, "a concurrent checkpoint survives repair");
+  assert.equal(saved.favorite, false);
+  assert.ok(saved.files.images["parent-backdrop"]);
+  assert.deepEqual(await require("node:fs/promises").readFile(join(folder, "media")), media);
+  await service.setOffline(true);
+  service.stop();
+  reopened = new DesktopDownloads(options);
+  const snapshot = reopened.snapshot().entries[0];
+  assert.ok(snapshot.parentBackdrop);
+  const response = await reopened.local(new Request(snapshot.parentBackdrop));
+  assert.equal(response.status, 200);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), picture);
+  assert.equal(reopened.snapshot().offline, true);
+});
+
 test("batch enqueue validates every item before writing and deduplicates existing and repeated items", async (context) => {
   const directory = await mkdtemp(join(tmpdir(), "zenstream-queue-"));
   const address = "http://127.0.0.1:1";
