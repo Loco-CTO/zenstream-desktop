@@ -33,6 +33,14 @@ async function signInstaller(
   for await (const chunk of createReadStream(path)) hash.update(chunk);
   const digest = hash.digest();
   const { size } = await stat(path);
+  const integrity = JSON.parse(await readFile(
+    join(directory, `update-integrity-${version}-${architecture}.json`), "utf8"));
+  if (integrity.schema !== 1 || integrity.version !== version || integrity.arch !== architecture ||
+      integrity.bytes !== size || integrity.sha512 !== digest.toString("hex") ||
+      typeof integrity.publisherRequired !== "boolean" ||
+      ![integrity.payloadSha512, integrity.workerSha512].every((v) => /^[a-f0-9]{128}$/.test(v ?? ""))) {
+    throw new Error("Installer payload integrity does not match the release.");
+  }
   const manifests = await Promise.all(
     (await readdir(directory))
       .filter((name) => /^(latest|rc|beta|preview)(?:-arm64)?\.yml$/.test(name))
@@ -61,9 +69,12 @@ async function signInstaller(
       expiresAt: new Date(Date.now() + 90 * 86400000).toISOString(),
       installer: {
         name,
-        layout: "staged-nsis-v1",
+        layout: "staged-nsis-v2",
         bytes: size,
         sha512: digest.toString("hex"),
+        payloadSha512: integrity.payloadSha512,
+        workerSha512: integrity.workerSha512,
+        publisherRequired: integrity.publisherRequired,
         url: `https://github.com/Loco-CTO/zenstream-desktop/releases/download/v${version}/${name}`,
       },
     }),

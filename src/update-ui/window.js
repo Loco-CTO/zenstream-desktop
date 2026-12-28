@@ -25,7 +25,9 @@ const strings = {
     failed: ["Update could not finish", "Close this window and check Versions before retrying."],
     "install-failed": ["Update could not start", "Return to Versions and check for a compatible update."],
     "download-failed": ["Download couldn’t finish", "Check your connection and try again."],
-    space: "Free up disk space and try the download again.",
+    space: "Free up disk space and try again.",
+    failures: { manual: "This release requires the official installer. Close ZenStream and run Setup in place.", integrity: "The update could not be verified. Download it again or use the official installer.", publisher: "Windows could not verify the required publisher. Use the official installer or contact support.", network: "The update server could not be reached. Check your connection and try again.", permissions: "Windows could not access the installation. Check permissions and close other ZenStream processes.", extraction: "The installer could not unpack the update. Check disk space and try again.", startup: "The updated app did not start successfully.", registration: "Windows could not confirm the installation registration.", replacement: "The application files could not be replaced or restored.", unexpected: "The update could not finish. Check the Desktop diagnostics before retrying." },
+    "check-failed": ["Update check failed", "Check your connection and try again."],
     unavailable: ["Update unavailable", "Return to Versions to check for updates."],
     current: "Installed version", target: "New version", channel: "Channel",
     stable: "Stable", preview: "Preview", download: "Download", retry: "Retry", cancel: "Cancel download", close: "Close", install: "Install and restart",
@@ -57,6 +59,8 @@ const strings = {
     "install-failed": ["アップデートを開始できませんでした", "「バージョン」に戻り、対応するアップデートを確認してください。"],
     "download-failed": ["ダウンロードを完了できませんでした", "接続を確認して、もう一度お試しください。"],
     space: "ディスクの空き容量を確保して、もう一度お試しください。",
+    failures: { manual: "この更新には公式インストーラーが必要です。ZenStream を終了して、同じ場所にインストールしてください。", integrity: "更新を検証できませんでした。再ダウンロードするか、公式インストーラーを使用してください。", publisher: "Windows で発行元を確認できませんでした。公式インストーラーを使用するか、サポートにお問い合わせください。", network: "更新サーバーに接続できませんでした。接続を確認して再試行してください。", permissions: "インストール先にアクセスできません。権限を確認し、他の ZenStream を終了してください。", extraction: "更新を展開できませんでした。空き容量を確認して再試行してください。", startup: "更新後のアプリを起動できませんでした。", registration: "Windows のインストール登録を確認できませんでした。", replacement: "アプリのファイルを置き換えたり復元したりできませんでした。", unexpected: "更新を完了できませんでした。診断ログを確認してください。" },
+    "check-failed": ["更新を確認できませんでした", "接続を確認して、もう一度お試しください。"],
     unavailable: ["アップデートを利用できません", "「バージョン」に戻ってアップデートを確認してください。"],
     current: "インストール済み", target: "新しいバージョン", channel: "チャンネル",
     stable: "安定版", preview: "プレビュー", download: "ダウンロード", retry: "再試行", cancel: "ダウンロードを中止", close: "閉じる", install: "インストールして再起動",
@@ -150,7 +154,9 @@ function render(state) {
   const phase = Array.isArray(copy[state.status]) ? state.status : "unavailable";
   const [title, detail] = copy[phase];
   text("heading", title);
-  text("description", state.error === "space" ? copy.space : detail);
+  const failure = state.error === "space" ? copy.space : copy.failures[state.error];
+  text("description", failure && ["restored", "failed"].includes(phase)
+    ? `${detail} ${failure}` : failure ?? detail);
   element("versions").hidden = !state.available;
   text("current-label", copy.current);
   text("target-label", copy.target);

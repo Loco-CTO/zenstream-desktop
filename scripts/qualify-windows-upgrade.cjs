@@ -1,21 +1,41 @@
 const assert = require("node:assert/strict");
-const { spawn } = require("node:child_process");
+const { execFile, spawn } = require("node:child_process");
 const { createHash, generateKeyPairSync, randomBytes } = require("node:crypto");
 const { createReadStream, createWriteStream } = require("node:fs");
 const { mkdir, readFile, readdir, rm, stat, writeFile } = require("node:fs/promises");
 const { createServer } = require("node:http");
 const { once } = require("node:events");
+const { finished } = require("node:stream/promises");
+const { promisify } = require("node:util");
 const { tmpdir } = require("node:os");
 const { dirname, join, resolve } = require("node:path");
 const { setTimeout: wait } = require("node:timers/promises");
 
-const baseline = "1.13.0-rc.3";
-const target = "1.13.0-rc.4";
+const baseline = "1.13.0-rc.5";
+const target = "1.13.0-rc.6";
 const manifestName = `ZenStream-Update-${target}-x64.json`;
 const installerName = `ZenStream-Setup-${target}-x64.exe`;
 const releasePath = `/Loco-CTO/zenstream-desktop/releases/download/v${target}/`;
 const releaseUrl = `https://github.com${releasePath}`;
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+let stage = "initializing";
+function progress(name) {
+  stage = name;
+  console.log(`Desktop qualification: ${name}`);
+}
+
+async function stopQualificationProcess(child) {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  const taskkill = join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
+  try {
+    await promisify(execFile)(taskkill, ["/PID", String(child.pid), "/T", "/F"], {
+      timeout: 10000, windowsHide: true,
+    });
+  } catch {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+  }
+  child.unref();
+}
 
 async function requireEventually(probe, description, milliseconds = 45000) {
   const deadline = Date.now() + milliseconds;
@@ -178,6 +198,7 @@ async function startFeed(directory, manifest) {
 }
 
 async function testUpgrade(executable, profile, directory, evidence) {
+  progress("seed profile");
   const { DownloadStore } = require("../src/store.cjs");
   const userFiles = join(profile, "qualification-downloads");
   await mkdir(userFiles, { recursive: true });
@@ -192,7 +213,7 @@ async function testUpgrade(executable, profile, directory, evidence) {
   db.db.close();
 
   const manifest = JSON.parse(await readFile(join(directory, manifestName), "utf8"));
-  assert.equal(manifest.installer.layout, "staged-nsis-v1");
+  assert.equal(manifest.installer.layout, "staged-nsis-v2");
   const server = await startFeed(directory, manifest);
   const trace = createWriteStream(join(evidence, "baseline-runtime.log"));
   const controlPort = server.address().port;
@@ -209,11 +230,17 @@ async function testUpgrade(executable, profile, directory, evidence) {
   const observed = new Set();
   let workerProfile;
   try {
+    await new Promise((done, fail) => {
+      previous.once("spawn", done);
+      previous.once("error", fail);
+    });
+    progress("start baseline");
     const main = await requireEventually(async () => {
       const page = await appPage(profile);
       return page && (await evaluate(page, "window.zenstreamDesktop?.build?.desktopVersion")) === baseline && page;
-    }, "installed RC3-versioned renderer");
+    }, "installed RC5-versioned renderer");
     assert.equal((await evaluate(main, "window.zenstreamDesktop.updatePreferences.check()")).status, "available");
+    progress("download update");
     await evaluate(main, "window.zenstreamDesktop.updatePreferences.download()");
     const form = await requireEventually(() => updatePage(profile), "native download window");
     await requireEventually(() => evaluate(form, "document.querySelector('h1')?.textContent === 'Download update'"), "download options rendering");
@@ -223,6 +250,7 @@ async function testUpgrade(executable, profile, directory, evidence) {
     await screenshot(form, evidence, "02-downloading");
     await requireEventually(async () => await evaluate(form, "document.querySelector('h1')?.textContent === 'Update ready to install'"), "verified download", 90000);
     await screenshot(form, evidence, "03-verified-download");
+    progress("install update and capture phases");
     await requireEventually(() => evaluate(form, press("Install and restart")), "the real install control");
 
     const workerFolders = join(profile, "updates");
@@ -255,10 +283,11 @@ async function testUpgrade(executable, profile, directory, evidence) {
     }, "standalone updater completion", 300000);
     assert.ok(completed.ok, completed.failure);
 
+    progress("verify restarted app and profile");
     const upgraded = await requireEventually(async () => {
       const page = await appPage(profile);
       return page && (await evaluate(page, "window.zenstreamDesktop?.build?.desktopVersion")) === target && page;
-    }, "real restarted RC4 renderer");
+    }, "real restarted RC6 renderer");
     await screenshot(upgraded, evidence, "10-restarted-app");
     if ((await stat(join(evidence, "06-installing.png")).catch(() => null))?.size > 1000) {
       observed.add("Installing update");
@@ -277,6 +306,7 @@ async function testUpgrade(executable, profile, directory, evidence) {
     assert.ok(observed.has("Installing update"), "The real installation screen was not captured.");
     assert.ok(observed.has("Restarting ZenStream"), "The real restart screen was not captured.");
   } finally {
+    progress("close qualification processes");
     if (workerProfile) {
       const page = await updatePage(workerProfile).catch(() => null);
       if (page) await evaluate(page, press("Close")).catch(() => undefined);
@@ -285,10 +315,17 @@ async function testUpgrade(executable, profile, directory, evidence) {
     }
     const page = await appPage(profile).catch(() => null);
     if (page) await command(page.webSocketDebuggerUrl, "Browser.close").catch(() => undefined);
-    if (previous.exitCode === null && previous.signalCode === null) previous.kill();
+    await stopQualificationProcess(previous);
+    // Electron descendants can retain inherited pipe handles on Windows.
+    // Detach them so they cannot keep the qualification process alive.
+    previous.stdout.unpipe(trace);
+    previous.stderr.unpipe(trace);
+    previous.stdout.destroy();
+    previous.stderr.destroy();
     trace.end();
+    await finished(trace);
     server.closeAllConnections();
-    server.close();
+    await new Promise((done) => server.close(done));
   }
 }
 
@@ -310,4 +347,15 @@ async function main() {
   } else throw new Error("Invalid signed upgrade qualification command.");
 }
 
-main().catch((error) => { console.error(error); process.exitCode = 1; });
+const watchdog = setTimeout(() => {
+  console.error(`Desktop qualification timed out during ${stage}.`);
+  process.exit(1);
+}, 12 * 60 * 1000);
+main().catch((error) => { console.error(error); process.exitCode = 1; }).finally(() => {
+  clearTimeout(watchdog);
+  // Any remaining handles indicate incomplete cleanup and must fail the job.
+  setTimeout(() => {
+    console.error("Desktop qualification did not close its resources.");
+    process.exit(1);
+  }, 5000).unref();
+});

@@ -211,6 +211,11 @@ test("downloads resume from disk and play with subtitles after restarting offlin
     artwork: Buffer.from("artwork"),
     slow: true,
     originalMime: "video/x-matroska",
+    subtitleMetadata: [
+      { name: "Signs", language: "ja" },
+      { language: "zh-TW" },
+      { language: "en" },
+    ],
   });
   const address = await listen(server);
   const directory = await mkdtemp(join(tmpdir(), "zenstream-downloads-"));
@@ -273,11 +278,17 @@ test("downloads resume from disk and play with subtitles after restarting offlin
   assert.equal(snapshot.entries.length, 1);
   const entry = snapshot.entries[0];
   assert.equal(entry.quality, "original");
+  assert.deepEqual(entry.subtitles.map((track) => track.label), [
+    "Signs", "Chinese (Taiwan)", "English",
+  ]);
+  assert.deepEqual(entry.subtitles.map((track) => track.language), ["ja", "zh-TW", "en"]);
   const scope = restored.profile.scope;
   const legacy = restored.store.find(scope, id);
   assert.ok(legacy.verifiedStamp);
   delete legacy.verifiedStamp;
+  legacy.files.subtitles[1].label = "zh-TW";
   restored.store.write(scope, legacy);
+  assert.equal(restored.snapshot().entries[0].subtitles[1].label, "Chinese (Taiwan)");
   const response = await restored.local(
     new Request(entry.url, { headers: { Range: "bytes=1000-1010" } }),
   );

@@ -16,6 +16,7 @@ function previewServer({
   holdTransfer,
   includeBundleContext = false,
   imageStatus = () => 200,
+  subtitleMetadata = [{ displayTitle: "English", language: "en" }],
 }) {
   const serverId = "desktop-preview";
   const user = { id: "preview-user", username: "Preview" };
@@ -291,13 +292,10 @@ function previewServer({
                 })),
               ),
             ],
-            subtitles: [
-              {
-                displayTitle: "English",
-                language: "en",
-                url: "/api/offline/assets/" + access[1] + "/captions",
-              },
-            ],
+            subtitles: subtitleMetadata.map((track) => ({
+              ...track,
+              url: "/api/offline/assets/" + access[1] + "/captions",
+            })),
           });
           return;
         }

@@ -1,4 +1,5 @@
 const { downloadVerifiedUpdate } = require("./update-download.cjs");
+const { updateFailure } = require("./update-errors.cjs");
 const {
   selectUpdateRelease,
   verifyUpdateManifest,
@@ -15,7 +16,7 @@ async function requestBytes(fetcher, url, maximum) {
   const response = await fetcher(url, { signal: AbortSignal.timeout(15000) });
   if (!response.ok || !response.body) {
     await response.body?.cancel();
-    throw new Error("The update server is unavailable.");
+    throw Object.assign(new Error("The update server is unavailable."), { code: "UPDATE_NETWORK" });
   }
   const chunks = [];
   let size = 0;
@@ -37,8 +38,14 @@ function projectUpdates({
   fetcher = fetch,
   stageUpdate = downloadVerifiedUpdate,
   install,
+  diagnose = () => {},
   now = Date.now,
 }) {
+  const report = (operation, error) => {
+    const failure = updateFailure(operation, error);
+    diagnose(failure);
+    return failure.reason;
+  };
   const saved = store.get(preferencesKey, {});
   let preferences = {
     channel: saved?.channel === "preview" ? "preview" : "stable",
@@ -155,9 +162,9 @@ function projectUpdates({
         status: release ? "available" : "current",
         available: release?.version ?? null,
       };
-    } catch {
+    } catch (error) {
       release = null;
-      state = { status: "check-failed", available: null };
+      state = { status: "check-failed", available: null, error: report("check", error) };
     } finally {
       pending = false;
     }
@@ -199,7 +206,7 @@ function projectUpdates({
       state = {
         status: transfer.signal.aborted ? "available" : "download-failed",
         available: release.version,
-        error: error?.code === "ENOSPC" ? "space" : undefined,
+        error: transfer.signal.aborted ? undefined : report("download", error),
       };
     } finally {
       transfer = undefined;
@@ -233,17 +240,18 @@ function projectUpdates({
         },
       );
       await staged.verify();
+      state = { status: "preparing", available: release.version };
       store.set(pendingInstallKey, release.version);
       await install(staged.path, {
         ...verifiedEnvelope,
         expected: { ...policy(), version: release.version },
       });
       state = { status: "installing", available: release.version };
-    } catch {
+    } catch (error) {
       store.set(pendingInstallKey, null);
-      await staged.discard();
+      await staged.discard().catch((cleanupError) => report("handoff", cleanupError));
       staged = null;
-      state = { status: "install-failed", available: release.version };
+      state = { status: "install-failed", available: release.version, error: report("handoff", error) };
     } finally {
       pending = false;
     }

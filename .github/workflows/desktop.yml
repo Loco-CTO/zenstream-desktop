@@ -28,7 +28,22 @@ on:
 permissions:
   contents: read
 jobs:
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .node-version
+      - name: Set up npm
+        run: npm install --global npm@11.8.0
+      - run: npm ci --strict-peer-deps
+      - run: npm run check:dependencies
   resolve:
+    needs: dependencies
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
@@ -76,14 +91,17 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: 24
+          node-version-file: zenstream-desktop/.node-version
+      - name: Set up npm
+        run: npm install --global npm@11.8.0
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
         with:
           version: 11.10.0
           package_json_file: zenstream/package.json
-      - run: pnpm install --frozen-lockfile
+      - run: pnpm install --frozen-lockfile --strict-peer-dependencies
         working-directory: zenstream
-      - run: npm ci
+      - run: npm ci --strict-peer-deps
+      - run: npm run check:dependencies
       - run: npm test
       - run: pnpm exec vitest run desktop
         working-directory: zenstream
@@ -101,6 +119,12 @@ jobs:
           }
           npm run dist:win
       - run: npm run smoke
+      - name: Verify the extracted production payload
+        if: matrix.build.target != ''
+        env:
+          TARGET_TAG: ${{ matrix.build.target }}
+          ZENSTREAM_WINDOWS_PUBLISHER: ${{ vars.ZENSTREAM_WINDOWS_PUBLISHER || '' }}
+        run: node scripts/build-update-integrity.cjs dist $env:TARGET_TAG.Substring(1) x64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: installer-${{ matrix.build.target || 'verification' }}
@@ -111,6 +135,7 @@ jobs:
             zenstream-desktop/dist/*.yml
             !zenstream-desktop/dist/builder-*.yml
             zenstream-desktop/dist/renderer-build.json
+            zenstream-desktop/dist/update-integrity-*.json
   sign:
     needs: [resolve, windows]
     if: github.ref == 'refs/heads/main' && contains(fromJSON('["schedule","workflow_dispatch","repository_dispatch"]'), github.event_name) && needs.resolve.outputs.builds != '[]' && !inputs.verify_only && github.event.action != 'web-verify'
@@ -146,13 +171,81 @@ jobs:
           TARGET_TAG: ${{ matrix.build.target }}
           DESKTOP_UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.DESKTOP_UPDATE_SIGNING_PRIVATE_KEY }}
         run: node scripts/sign-desktop-update.cjs files x64
+      - name: Remove internal build metadata
+        run: rm files/update-integrity-*.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: signed-installer-${{ matrix.build.target }}
           path: files/
           if-no-files-found: error
-  draft:
+  qualify-rc6:
     needs: [resolve, sign]
+    if: needs.sign.result == 'success'
+    runs-on: windows-latest
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        build: ${{ fromJSON(needs.resolve.outputs.builds) }}
+        qualification: [upgrade, setup, migration]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: matrix.build.target == 'v1.13.0-rc.6'
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: matrix.build.target == 'v1.13.0-rc.6'
+        with:
+          node-version: 24
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: matrix.build.target == 'v1.13.0-rc.6' && matrix.qualification != 'migration'
+        with:
+          repository: Loco-CTO/zenstream
+          ref: ${{ matrix.build.sha }}
+          path: web
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+        if: matrix.build.target == 'v1.13.0-rc.6' && matrix.qualification != 'migration'
+        with:
+          version: 11.10.0
+          package_json_file: web/package.json
+      - name: Install qualification dependencies
+        if: matrix.build.target == 'v1.13.0-rc.6' && matrix.qualification != 'migration'
+        shell: pwsh
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop dependency installation failed.' }
+          pnpm --dir web install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw 'Web dependency installation failed.' }
+      - name: Qualify unsigned upgrade or custom setup
+        if: matrix.build.target == 'v1.13.0-rc.6' && matrix.qualification != 'migration'
+        env:
+          WEB_TAG: ${{ matrix.build.tag }}
+        shell: pwsh
+        run: ./scripts/qualify-windows-upgrade.ps1 -WebDirectory web -EvidenceDirectory qualification-evidence -Mode ${{ matrix.qualification }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: matrix.build.target == 'v1.13.0-rc.6' && matrix.qualification == 'migration'
+        with:
+          name: signed-installer-${{ matrix.build.target }}
+          path: release
+      - name: Qualify the actual unsigned RC5 to RC6 migration
+        if: matrix.build.target == 'v1.13.0-rc.6' && matrix.qualification == 'migration'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: ./scripts/qualify-release-migration.ps1 -ReleaseDirectory release -Version 1.13.0-rc.6 -EvidenceDirectory migration-evidence
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && matrix.build.target == 'v1.13.0-rc.6'
+        with:
+          name: desktop-rc6-${{ matrix.qualification }}-evidence
+          path: |
+            migration-evidence/
+            qualification-evidence/
+          if-no-files-found: error
+          retention-days: 30
+  draft:
+    needs: [resolve, sign, qualify-rc6]
     if: needs.sign.result == 'success'
     runs-on: ubuntu-latest
     permissions:
@@ -179,3 +272,14 @@ jobs:
           if [[ "$TAG" == *-rc.* ]]; then flags+=(--prerelease); fi
           gh release create "$TAG" --draft --target "$GITHUB_SHA" "${flags[@]}" \
             --title "ZenStream Desktop $TAG" --notes "Web $WEB ($SHA). Desktop $GITHUB_SHA. [Downloads and release notes](https://zenstream.dev/download/desktop/#$TAG) | [Documentation](https://zenstream.dev/docs/desktop/)" files/*
+
+  dependency-compatibility:
+    name: Dependency compatibility
+    needs: [dependencies]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful validation
+        env:
+          RESULT: ${{ needs.dependencies.result }}
+        run: test "$RESULT" = success

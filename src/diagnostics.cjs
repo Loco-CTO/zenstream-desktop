@@ -46,6 +46,7 @@ const events = Object.freeze({
   "pip.topmost-restored": "info",
   "pip.topmost-failed": "warn",
   "updates.action": "info",
+  "updates.failed": "error",
 });
 const allowedCodes = new Set([
   "EACCES",
@@ -87,6 +88,9 @@ const operations = new Set([
   "download",
   "cancel",
   "apply",
+  "handoff", "validate-install-location", "verify-manifest", "verify-installer",
+  "extract-application", "verify-payload", "verify-worker", "stage-application-binaries",
+  "wait-for-desktop-exit", "replace-binaries", "start-replacement", "confirm-registration", "restore",
 ]);
 const reasons = new Set([
   "media-ended",
@@ -99,6 +103,8 @@ const reasons = new Set([
   "oom",
   "launch-failed",
   "integrity-failure",
+  "manual", "space", "permissions", "integrity", "extraction", "startup", "registration", "replacement", "unexpected",
+  "publisher", "network",
 ]);
 const versions = /^\d{1,5}\.\d{1,5}\.\d{1,5}(?:-[a-z0-9.-]{1,30})?$/i;
 const id = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
