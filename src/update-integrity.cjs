@@ -120,42 +120,4 @@ async function verifyTree(root, expected) {
   }
 }
 
-// The Run entry checks the script hash before executing it. The script checks
-// every worker file before starting Electron, including its DLLs and app.asar.
-async function recoveryScript(root, expected) {
-  const entries = await treeEntries(await treeFiles(root));
-  if (!digestPattern.test(expected ?? "") || entriesDigest(entries) !== expected) {
-    throw new Error("Update worker integrity verification failed.");
-  }
-  const inventory = Buffer.from(JSON.stringify(entries)).toString("base64");
-  const id = require("node:path").basename(require("node:path").dirname(root));
-  if (!/^[a-f0-9]{32}$/.test(id)) throw new Error("Invalid recovery transaction.");
-  const escaped = root.replaceAll("'", "''");
-  return `$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-$env:PSModulePath = $PSHOME + '\\Modules'
-$root = '${escaped}'
-$entries = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${inventory}')) | ConvertFrom-Json
-$expected = @{}
-foreach ($entry in $entries) { $expected[$entry[0]] = $entry }
-$pending = [Collections.Generic.Stack[string]]::new()
-$pending.Push('')
-$count = 0
-while ($pending.Count) {
-  $prefix = $pending.Pop()
-  $dir = if ($prefix) { Join-Path $root $prefix } else { $root }
-  foreach ($item in Get-ChildItem -LiteralPath $dir -Force) {
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Recovery runtime contains a link.' }
-    $name = if ($prefix) { $prefix + '/' + $item.Name } else { $item.Name }
-    if ($item.PSIsContainer) { $pending.Push($name); continue }
-    $entry = $expected[$name]
-    if (!$entry -or $item.Length -ne $entry[1] -or (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA512).Hash -ne $entry[2]) { throw 'Recovery runtime verification failed.' }
-    $count++
-  }
-}
-if ($count -ne $entries.Count) { throw 'Recovery runtime is incomplete.' }
-Start-Process -FilePath (Join-Path $root 'Updater.exe') -WorkingDirectory $root -ArgumentList '--zenstream-update-worker=${id}'
-`;
-}
-
-module.exports = { payloadDigest, workerDigest, copyWorker, verifyTree, recoveryScript, treeFiles, treeDigest };
+module.exports = { payloadDigest, workerDigest, copyWorker, verifyTree, treeFiles, treeDigest };
