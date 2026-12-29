@@ -29,6 +29,8 @@ When a release is configured for Authenticode, the signed manifest also requires
 
 The independent updater retains the previous application directory, restarts Desktop, and updates the Windows registration after the new renderer acknowledges startup. An interrupted exchange or failed startup restores the previous directory. The app profile and every configured download root must be outside the application directory. Automatic updates currently require a per-user Windows registration. Per-machine access and changes between signing publishers require separate qualification. Integrity checks protect against modified downloads and staging files. A process that already controls the user's account can alter that account's files and registry, so this mechanism cannot protect against a fully compromised account.
 
+The updater verifies the staged candidate while Desktop is still open, then verifies the installed tree again before starting it. The updater closes automatically once the new renderer has acknowledged startup and the registration is committed. Interactive Setup closes its window before the NSIS bootstrapper launches the registered application when the launch option is selected.
+
 ### Migrate RC4 and RC5
 
 The updater shipped in RC4 and RC5 requires a valid Authenticode publisher before it can start the new updater. Their production installers and executables are unsigned. Those installed clients cannot securely reach the fixed updater automatically. The first upgrade must use the official installer in place. Later updates can use the new automatic path.

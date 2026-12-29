@@ -36,17 +36,31 @@ async function treeFiles(root, include = () => true) {
 }
 
 async function treeEntries(files) {
-  const entries = [];
-  for (const file of [...files].sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)))) {
-    const hash = createHash("sha512");
-    let size = 0;
-    for await (const chunk of createReadStream(file.path)) {
-      size += chunk.length;
-      hash.update(chunk);
+  const sorted = [...files].sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)));
+  const entries = new Array(sorted.length);
+  let next = 0;
+  let failure;
+  async function readFiles() {
+    while (!failure) {
+      const index = next++;
+      if (index >= sorted.length) return;
+      const file = sorted[index];
+      try {
+        const hash = createHash("sha512");
+        let size = 0;
+        for await (const chunk of createReadStream(file.path)) {
+          size += chunk.length;
+          hash.update(chunk);
+        }
+        if (size !== file.size) throw new Error("Update changed while being verified.");
+        entries[index] = [file.name, size, hash.digest("hex")];
+      } catch (error) { failure = error; }
     }
-    if (size !== file.size) throw new Error("Update changed while being verified.");
-    entries.push([file.name, size, hash.digest("hex")]);
   }
+  // Bound concurrent reads to avoid exhausting Windows handles. Keep entries in
+  // path order so parallel I/O does not change the signed digest format.
+  await Promise.all(Array.from({ length: Math.min(12, sorted.length) }, readFiles));
+  if (failure) throw failure;
   return entries;
 }
 

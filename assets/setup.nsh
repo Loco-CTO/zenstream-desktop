@@ -1,4 +1,6 @@
 !ifndef BUILD_UNINSTALLER
+  !define ZENSTREAM_SETUP_LAUNCH_HKCU 10
+  !define ZENSTREAM_SETUP_LAUNCH_HKLM 11
   !macro preInit
     ${StdUtils.TestParameter} $0 "zenstream-extract-update"
     ${If} $0 == "true"
@@ -29,7 +31,37 @@
       IfErrors 0 +2
         StrCpy $2 2
       SetOutPath "$TEMP"
+      ; Launch only after the setup UI has exited and released its files.
+      ${If} $2 == ${ZENSTREAM_SETUP_LAUNCH_HKCU}
+      ${OrIf} $2 == ${ZENSTREAM_SETUP_LAUNCH_HKLM}
+        SetRegView 64
+        ClearErrors
+        ${If} $2 == ${ZENSTREAM_SETUP_LAUNCH_HKCU}
+          ReadRegStr $R8 HKCU "${INSTALL_REGISTRY_KEY}" "InstallLocation"
+        ${Else}
+          ReadRegStr $R8 HKLM "${INSTALL_REGISTRY_KEY}" "InstallLocation"
+        ${EndIf}
+        IfErrors ZenStreamSetupLaunchFailed
+        ${If} $R8 == ""
+          Goto ZenStreamSetupLaunchFailed
+        ${EndIf}
+        ${IfNot} ${FileExists} "$R8\${APP_EXECUTABLE_FILENAME}"
+          Goto ZenStreamSetupLaunchFailed
+        ${EndIf}
+        ClearErrors
+        SetOutPath "$R8"
+        IfErrors ZenStreamSetupLaunchFailed
+        Exec '"$R8\${APP_EXECUTABLE_FILENAME}"'
+        IfErrors ZenStreamSetupLaunchFailed
+        SetOutPath "$TEMP"
+        StrCpy $2 0
+      ${EndIf}
       SetErrorLevel $2
+      Quit
+    ZenStreamSetupLaunchFailed:
+      SetOutPath "$TEMP"
+      MessageBox MB_OK|MB_ICONEXCLAMATION "Setup could not launch ZenStream. Open it from the Start menu." /SD IDOK
+      SetErrorLevel 2
       Quit
     ZenStreamSilentInstall:
       ; A managed silent install must not start while the standalone updater owns the tree.

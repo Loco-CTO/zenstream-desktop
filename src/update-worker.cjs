@@ -15,6 +15,7 @@ const windows = require("./update-windows.cjs");
 const trust = require("./update-trust.cjs");
 const { verifyUpdateManifest, verifyInstallerFile } = require("./update-verification.cjs");
 const { copyWorker, verifyTree } = require("./update-integrity.cjs");
+const { stageCandidate } = require("./update-staging.cjs");
 const { extractInstaller } = require("./update-extract.cjs");
 const { updateFailure } = require("./update-errors.cjs");
 const { readInstalledPolicy } = require("./update-installed-policy.cjs");
@@ -260,10 +261,9 @@ async function worker(app, id) {
     if (build.desktopVersion !== descriptor.version || build.webVersion !== descriptor.webVersion ||
         build.webSha !== descriptor.webCommit) throw new Error("Extracted version does not match the signed package.");
     if (descriptor.publisherRequired) await windows.verifyPublisher(installer, join(payload, task.executable));
-    if (previousStage?.status !== "ready") {
-      operation = "stage-application-binaries";
-      await cp(payload, attempt.candidate, { recursive: true, errorOnExist: true, force: false });
-    }
+    operation = "stage-application-binaries";
+    await stageCandidate({ payload, candidate: attempt.candidate, digest: descriptor.payloadSha512,
+      alreadyStaged: previousStage?.status === "ready" });
     transition("waiting");
     await writeRecord(join(directory, "worker.json"), { status: "ready" });
     operation = "wait-for-desktop-exit";
@@ -273,8 +273,6 @@ async function worker(app, id) {
       return command?.install === true && (await ownership.owner(active)) === id && !ownership.alive(task.pid);
     }, 45000, "Desktop did not close for the update.");
     transition("installing");
-    operation = "verify-candidate";
-    await verifyTree(attempt.candidate, descriptor.payloadSha512);
     await attempt.replace();
     operation = "verify-installed";
     await verifyTree(task.installation, descriptor.payloadSha512);
@@ -329,6 +327,9 @@ async function worker(app, id) {
       await windows.disarmRecovery(id).catch(() => console.error("Desktop recovery disarm failed."));
       await ownership.release(active, id);
     }
+    // The restarted renderer has acknowledged startup and registration is
+    // committed. Closing here keeps the updater from covering the app.
+    if (status === "complete") view.window.close();
   }
 }
 

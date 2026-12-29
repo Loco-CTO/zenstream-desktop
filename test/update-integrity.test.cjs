@@ -11,6 +11,19 @@ const { payloadDigest, workerDigest, copyWorker, verifyTree, recoveryScript } =
 const { updateFailure } = require("../src/update-errors.cjs");
 const { recoveryCommand, publisherPolicy } = require("../src/update-windows.cjs");
 
+test("parallel tree hashing preserves the signed path and digest format", async (t) => {
+  const { createHash } = require("node:crypto");
+  const root = await mkdtemp(join(tmpdir(), "zenstream-tree-order-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const names = ["z.txt", "A.txt", "a-1.txt", "é.txt"];
+  for (const name of names) await writeFile(join(root, name), name);
+  const hash = (bytes) => createHash("sha512").update(bytes).digest("hex");
+  const entries = names.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
+    .map((name) => [name, Buffer.byteLength(name), hash(name)]);
+  const expected = hash(entries.map((entry) => JSON.stringify(entry) + "\n").join(""));
+  assert.equal(await payloadDigest(root), expected);
+});
+
 test("signed tree and worker digests cover additions, omissions, names and bytes", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "zenstream-integrity-"));
   t.after(() => rm(root, { recursive: true, force: true }));
