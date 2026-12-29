@@ -1,10 +1,10 @@
-const { spawn } = require("node:child_process");
 const { readFile, readdir, realpath } = require("node:fs/promises");
 const { basename, dirname, join, relative, resolve, sep, isAbsolute } = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
 const { createUpdateWindow } = require("./update-window.cjs");
 const { setupRegistrations, verifyPublisher } = require("./update-windows.cjs");
 const ownership = require("./update-ownership.cjs");
+const { installWithEngine, setupExitCode } = require("./setup-handoff.cjs");
 const { signedSetup, rendererBuild } = require("../package.json");
 
 function overlap(a, b) {
@@ -40,17 +40,6 @@ function profileRoots(profile) {
   } finally { db.close(); }
 }
 
-async function installWithEngine(engine, scope, directory) {
-  await new Promise((done, fail) => {
-    // NSIS requires an unquoted /D argument at the end, including when it contains spaces.
-    const child = spawn(engine, ["/S", scope === "HKLM" ? "/allusers" : "/currentuser", `/D=${directory}`], {
-      cwd: dirname(engine), windowsVerbatimArguments: true, stdio: "ignore", windowsHide: true,
-    });
-    child.once("error", fail);
-    child.once("exit", (code) => code === 0 ? done() : fail(new Error("Windows installation failed.")));
-  });
-}
-
 async function setupWindow(app, engine) {
   if (!app.isPackaged || process.platform !== "win32" || !isAbsolute(engine ?? "") ||
       basename(process.execPath) !== "ZenStreamSetupUI.exe") throw new Error("Invalid Setup entrypoint.");
@@ -63,6 +52,8 @@ async function setupWindow(app, engine) {
   const defaultDirectory = join(process.env.LOCALAPPDATA, "Programs", "ZenStream");
   const systemDirectory = join(process.env.ProgramFiles, "ZenStream");
   let directory = existing?.directory ?? defaultDirectory;
+  let installedScope;
+  let exitCode;
   let status = registrations.length > 1 ? "setup-error" : "setup-welcome";
   let error = registrations.length > 1 ? "duplicate" : undefined;
   let view;
@@ -128,6 +119,7 @@ async function setupWindow(app, engine) {
         if (signedSetup) await verifyPublisher(process.execPath, join(directory, "ZenStream.exe"));
         await ownership.release(lock, ownerId);
         reserved = false;
+        installedScope = selectedScope;
         return transition("setup-complete");
       } catch (cause) {
         console.error("Desktop Setup:", cause.message);
@@ -137,24 +129,19 @@ async function setupWindow(app, engine) {
         if (reserved) await ownership.release(lock, ownerId);
       }
     },
-    async finishSetup(launch) {
+    finishSetup(launch) {
       if (status !== "setup-complete") return snapshot();
-      if (launch === true) {
-        await new Promise((done, fail) => {
-          const child = spawn(join(directory, "ZenStream.exe"), [], { cwd: directory, detached: true, stdio: "ignore" });
-          child.once("error", fail);
-          child.once("spawn", () => { child.unref(); done(); });
-        });
-      }
-      app.quit();
-      return snapshot();
+      // Exit the setup UI first. The outer NSIS process launches Desktop only
+      // after ExecWait returns, using the verified Windows registration.
+      exitCode = setupExitCode(launch === true, installedScope);
+      return app.exit(exitCode);
     },
   };
   view = createUpdateWindow({ locale: app.getLocale(), icon: join(process.resourcesPath, "update-ui", "icon.png"), actions, setup: true });
   view.window.on("close", (event) => {
     if (["setup-checking", "setup-installing", "setup-verifying"].includes(status)) event.preventDefault();
   });
-  view.window.once("closed", () => app.exit(status === "setup-complete" ? 0 : 2));
+  view.window.once("closed", () => app.exit(exitCode ?? (status === "setup-complete" ? 0 : 2)));
   await view.ready;
 }
 

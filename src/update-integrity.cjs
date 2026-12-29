@@ -36,17 +36,31 @@ async function treeFiles(root, include = () => true) {
 }
 
 async function treeEntries(files) {
-  const entries = [];
-  for (const file of [...files].sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)))) {
-    const hash = createHash("sha512");
-    let size = 0;
-    for await (const chunk of createReadStream(file.path)) {
-      size += chunk.length;
-      hash.update(chunk);
+  const sorted = [...files].sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)));
+  const entries = new Array(sorted.length);
+  let next = 0;
+  let failure;
+  async function readFiles() {
+    while (!failure) {
+      const index = next++;
+      if (index >= sorted.length) return;
+      const file = sorted[index];
+      try {
+        const hash = createHash("sha512");
+        let size = 0;
+        for await (const chunk of createReadStream(file.path)) {
+          size += chunk.length;
+          hash.update(chunk);
+        }
+        if (size !== file.size) throw new Error("Update changed while being verified.");
+        entries[index] = [file.name, size, hash.digest("hex")];
+      } catch (error) { failure = error; }
     }
-    if (size !== file.size) throw new Error("Update changed while being verified.");
-    entries.push([file.name, size, hash.digest("hex")]);
   }
+  // Bound concurrent reads to avoid exhausting Windows handles. Keep entries in
+  // path order so parallel I/O does not change the signed digest format.
+  await Promise.all(Array.from({ length: Math.min(12, sorted.length) }, readFiles));
+  if (failure) throw failure;
   return entries;
 }
 
@@ -106,42 +120,4 @@ async function verifyTree(root, expected) {
   }
 }
 
-// The Run entry checks the script hash before executing it. The script checks
-// every worker file before starting Electron, including its DLLs and app.asar.
-async function recoveryScript(root, expected) {
-  const entries = await treeEntries(await treeFiles(root));
-  if (!digestPattern.test(expected ?? "") || entriesDigest(entries) !== expected) {
-    throw new Error("Update worker integrity verification failed.");
-  }
-  const inventory = Buffer.from(JSON.stringify(entries)).toString("base64");
-  const id = require("node:path").basename(require("node:path").dirname(root));
-  if (!/^[a-f0-9]{32}$/.test(id)) throw new Error("Invalid recovery transaction.");
-  const escaped = root.replaceAll("'", "''");
-  return `$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-$env:PSModulePath = $PSHOME + '\\Modules'
-$root = '${escaped}'
-$entries = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${inventory}')) | ConvertFrom-Json
-$expected = @{}
-foreach ($entry in $entries) { $expected[$entry[0]] = $entry }
-$pending = [Collections.Generic.Stack[string]]::new()
-$pending.Push('')
-$count = 0
-while ($pending.Count) {
-  $prefix = $pending.Pop()
-  $dir = if ($prefix) { Join-Path $root $prefix } else { $root }
-  foreach ($item in Get-ChildItem -LiteralPath $dir -Force) {
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Recovery runtime contains a link.' }
-    $name = if ($prefix) { $prefix + '/' + $item.Name } else { $item.Name }
-    if ($item.PSIsContainer) { $pending.Push($name); continue }
-    $entry = $expected[$name]
-    if (!$entry -or $item.Length -ne $entry[1] -or (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA512).Hash -ne $entry[2]) { throw 'Recovery runtime verification failed.' }
-    $count++
-  }
-}
-if ($count -ne $entries.Count) { throw 'Recovery runtime is incomplete.' }
-Start-Process -FilePath (Join-Path $root 'Updater.exe') -WorkingDirectory $root -ArgumentList '--zenstream-update-worker=${id}'
-`;
-}
-
-module.exports = { payloadDigest, workerDigest, copyWorker, verifyTree, recoveryScript, treeFiles, treeDigest };
+module.exports = { payloadDigest, workerDigest, copyWorker, verifyTree, treeFiles, treeDigest };

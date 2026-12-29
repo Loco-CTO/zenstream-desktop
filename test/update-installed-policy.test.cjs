@@ -29,11 +29,22 @@ test("reading installed publisher policy does not lock the installed ASAR", {
       console.log("POLICY=" + policy);
     })().catch(() => { process.exitCode = 1; });
   `;
-  const { stdout } = await promisify(execFile)(require("electron"), ["-e", script], {
+  const runElectron = () => promisify(execFile)(require("electron"), ["-e", script], {
     env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", TEST_HELPER: require.resolve("../src/update-installed-policy.cjs"),
       TEST_INSTALL: installation, TEST_TRANSACTION: transaction },
     timeout: 45000, windowsHide: true,
   });
+  let result;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      result = await runElectron();
+      break;
+    } catch (error) {
+      if (error.code !== "EBUSY" || attempt >= 5) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
+    }
+  }
+  const { stdout } = result;
   assert.match(stdout, /POLICY=true/);
   assert.ok((await readFile(join(installation + ".previous", "resources", "app.asar"))).length > 0);
 });

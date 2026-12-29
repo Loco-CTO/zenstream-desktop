@@ -15,6 +15,7 @@ const windows = require("./update-windows.cjs");
 const trust = require("./update-trust.cjs");
 const { verifyUpdateManifest, verifyInstallerFile } = require("./update-verification.cjs");
 const { copyWorker, verifyTree } = require("./update-integrity.cjs");
+const { stageCandidate } = require("./update-staging.cjs");
 const { extractInstaller } = require("./update-extract.cjs");
 const { updateFailure } = require("./update-errors.cjs");
 const { readInstalledPolicy } = require("./update-installed-policy.cjs");
@@ -62,7 +63,6 @@ async function prepareHandoff({ profile, executable, installer, manifestBytes, s
   await ownership.reserve(active, id);
   const directory = join(area, id);
   const worker = join(directory, "runtime", name);
-  let recoveryArmed = false;
   let operation = "verify-installer";
   try {
     await mkdir(directory);
@@ -95,12 +95,9 @@ async function prepareHandoff({ profile, executable, installer, manifestBytes, s
       return state?.status === "ready";
     }, 240000, "The independent updater did not become ready.");
     if (!canQuit()) throw new Error("Desktop storage changed while the update was being prepared.");
-    await windows.armRecovery(worker, id, descriptor.workerSha512);
-    recoveryArmed = true;
     await writeRecord(join(directory, "continue.json"), { install: true });
   } catch (error) {
     await writeRecord(join(directory, "continue.json"), { install: false }).catch(() => console.error("Desktop update cancellation could not be saved."));
-    if (recoveryArmed) await windows.disarmRecovery(id).catch(() => console.error("Desktop recovery disarm failed."));
     await ownership.release(active, id);
     error.updateFailure = updateFailure(operation, error);
     throw error;
@@ -131,12 +128,14 @@ async function resumeOnLaunch(app) {
   const directory = workerLocation(profile, id);
   const phase = await optional(join(directory, "replacement.json"));
   const command = await optional(join(directory, "continue.json"));
-  if (phase?.phase === "verified" || phase?.phase === "restored") return false;
+  if (phase?.phase === "verified" || phase?.phase === "restored") {
+    await ownership.release(active, id);
+    return false;
+  }
   if (phase?.phase === "verifying" && process.argv.includes(`--zenstream-update-start=${id}`)) return false;
   const task = await optional(join(directory, "handoff.json"));
   if (!command?.install && !phase) {
     if (!task || !ownership.alive(task.pid)) {
-      await windows.disarmRecovery(id).catch(() => console.error("Desktop recovery disarm failed."));
       await ownership.release(active, id);
     }
     return false;
@@ -260,10 +259,9 @@ async function worker(app, id) {
     if (build.desktopVersion !== descriptor.version || build.webVersion !== descriptor.webVersion ||
         build.webSha !== descriptor.webCommit) throw new Error("Extracted version does not match the signed package.");
     if (descriptor.publisherRequired) await windows.verifyPublisher(installer, join(payload, task.executable));
-    if (previousStage?.status !== "ready") {
-      operation = "stage-application-binaries";
-      await cp(payload, attempt.candidate, { recursive: true, errorOnExist: true, force: false });
-    }
+    operation = "stage-application-binaries";
+    await stageCandidate({ payload, candidate: attempt.candidate, digest: descriptor.payloadSha512,
+      alreadyStaged: previousStage?.status === "ready" });
     transition("waiting");
     await writeRecord(join(directory, "worker.json"), { status: "ready" });
     operation = "wait-for-desktop-exit";
@@ -273,8 +271,6 @@ async function worker(app, id) {
       return command?.install === true && (await ownership.owner(active)) === id && !ownership.alive(task.pid);
     }, 45000, "Desktop did not close for the update.");
     transition("installing");
-    operation = "verify-candidate";
-    await verifyTree(attempt.candidate, descriptor.payloadSha512);
     await attempt.replace();
     operation = "verify-installed";
     await verifyTree(task.installation, descriptor.payloadSha512);
@@ -326,9 +322,11 @@ async function worker(app, id) {
   } finally {
     const handedOff = (await optional(join(directory, "continue.json")))?.install === true;
     if (handedOff && safeToClear && (await ownership.owner(active)) === id) {
-      await windows.disarmRecovery(id).catch(() => console.error("Desktop recovery disarm failed."));
       await ownership.release(active, id);
     }
+    // The restarted renderer has acknowledged startup and registration is
+    // committed. Closing here keeps the updater from covering the app.
+    if (status === "complete") view.window.close();
   }
 }
 

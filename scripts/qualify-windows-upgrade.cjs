@@ -101,10 +101,12 @@ function press(button) {
 
 async function testSetup(installer, destination, evidence) {
   const profile = join(tmpdir(), "zenstream-setup-ui");
+  const launchedProfile = join(dirname(destination), "setup-launched-profile");
   await rm(join(profile, "DevToolsActivePort"), { force: true });
   const child = spawn(installer, [], {
     cwd: dirname(installer),
-    env: { ...process.env, ZENSTREAM_QUALIFICATION_FEED: "http://127.0.0.1:1" },
+    env: { ...process.env, ZENSTREAM_DESKTOP_USER_DATA: launchedProfile,
+      ZENSTREAM_QUALIFICATION_FEED: "http://127.0.0.1:1" },
     stdio: "inherit",
   });
   let page;
@@ -141,10 +143,22 @@ async function testSetup(installer, destination, evidence) {
       return stage === "setup-complete";
     }, "custom Setup completion", 120000);
     assert.ok(captured.has("setup-installing"), "The packaged Setup installation screen was not captured.");
-    await evaluate(page, "document.getElementById('launch').checked = false");
+    await evaluate(page, "document.getElementById('launch').checked = true");
+    const finishedAt = Date.now();
     assert.equal(await evaluate(page, primary), true);
-    await requireEventually(() => child.exitCode !== null || child.signalCode !== null, "Setup exit", 15000);
-    assert.equal(child.exitCode, 0);
+    const [setupExitMs, { app: launched, rendererReadyMs }] = await Promise.all([
+      requireEventually(() => child.exitCode !== null || child.signalCode !== null, "Setup exit", 60000)
+        .then(() => { assert.equal(child.exitCode, 0); return Date.now() - finishedAt; }),
+      requireEventually(async () => {
+        const app = await appPage(launchedProfile);
+        return app && (await evaluate(app, "window.zenstreamDesktop?.build?.desktopVersion")) === target && app;
+      }, "Desktop launched after Setup finishes", 90000)
+        .then((app) => ({ app, rendererReadyMs: Date.now() - finishedAt })),
+    ]);
+    await screenshot(launched, evidence, "setup-06-launched-app");
+    await writeFile(join(evidence, "setup-finish-timing.json"), JSON.stringify({
+      setupExitMs, rendererReadyMs,
+    }, null, 2));
   } catch (error) {
     if (page) {
       await screenshot(page, evidence, "setup-last-observed").catch(() => {});
@@ -154,6 +168,8 @@ async function testSetup(installer, destination, evidence) {
     }
     throw error;
   } finally {
+    const launched = await appPage(launchedProfile).catch(() => null);
+    if (launched) await command(launched.webSocketDebuggerUrl, "Browser.close").catch(() => {});
     if (child.exitCode === null && child.signalCode === null) child.kill();
   }
 }
@@ -264,21 +280,20 @@ async function testUpgrade(executable, profile, directory, evidence) {
       ["Waiting for ZenStream to close", "05-handover"],
       ["Restarting ZenStream", "07-restarting"],
       ["Checking the new version", "08-verifying"],
-      ["Update installed", "09-completed"],
     ]);
     const completed = await requireEventually(async () => {
       const failure = await readFile(join(evidence, "handoff-failure.json"), "utf8").catch(() => null);
       if (failure) return { failure };
       const runtime = await readFile(join(workerProfile, "worker.json"), "utf8").catch(() => null);
       if (runtime && JSON.parse(runtime).status === "failed") return { failure: runtime };
-      const view = await updatePage(workerProfile);
-      if (!view) return false;
+      const view = await updatePage(workerProfile).catch(() => null);
+      const journal = await readFile(join(workerProfile, "replacement.json"), "utf8").catch(() => null);
+      if (!view) return journal && JSON.parse(journal).phase === "verified" && { ok: true };
       const phase = await evaluate(view, "document.querySelector('h1')?.textContent");
       if (phases.has(phase) && !observed.has(phase)) {
         await screenshot(view, evidence, phases.get(phase));
         observed.add(phase);
       }
-      if (phase === "Update installed") return { ok: true };
       if (phase === "Update could not finish" || phase === "Previous version restored") return { failure: phase };
     }, "standalone updater completion", 300000);
     assert.ok(completed.ok, completed.failure);
