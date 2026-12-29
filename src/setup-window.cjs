@@ -4,7 +4,7 @@ const { DatabaseSync } = require("node:sqlite");
 const { createUpdateWindow } = require("./update-window.cjs");
 const { setupRegistrations, verifyPublisher } = require("./update-windows.cjs");
 const ownership = require("./update-ownership.cjs");
-const { setupExitCode } = require("./setup-handoff.cjs");
+const { installWithEngine, setupExitCode } = require("./setup-handoff.cjs");
 const { signedSetup, rendererBuild } = require("../package.json");
 
 function overlap(a, b) {
@@ -38,17 +38,6 @@ function profileRoots(profile) {
     for (const { data } of db.prepare("SELECT data FROM downloads").iterate()) result.push(JSON.parse(data).root);
     return [...new Set(result.filter(Boolean))];
   } finally { db.close(); }
-}
-
-async function installWithEngine(engine, scope, directory) {
-  await new Promise((done, fail) => {
-    // NSIS requires an unquoted /D argument at the end, including when it contains spaces.
-    const child = spawn(engine, ["/S", scope === "HKLM" ? "/allusers" : "/currentuser", `/D=${directory}`], {
-      cwd: dirname(engine), windowsVerbatimArguments: true, stdio: "ignore", windowsHide: true,
-    });
-    child.once("error", fail);
-    child.once("exit", (code) => code === 0 ? done() : fail(new Error("Windows installation failed.")));
-  });
 }
 
 async function setupWindow(app, engine) {

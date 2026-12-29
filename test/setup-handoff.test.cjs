@@ -1,8 +1,15 @@
 const assert = require("node:assert/strict");
 const { readFile } = require("node:fs/promises");
+const { randomUUID } = require("node:crypto");
+const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
-const { setupExitCode, setupLaunchCodes } = require("../src/setup-handoff.cjs");
+const { installWithEngine, setupExitCode, setupLaunchCodes } = require("../src/setup-handoff.cjs");
+
+test("Setup propagates an installer launch failure", async () => {
+  const missing = join(tmpdir(), "zenstream-missing-" + randomUUID(), "setup.exe");
+  await assert.rejects(installWithEngine(missing, "HKCU", tmpdir()), { code: "ENOENT" });
+});
 
 test("Setup requests a launch only for the selected, verified installation scope", async () => {
   assert.equal(setupExitCode(false, "HKCU"), 0);
