@@ -10,6 +10,7 @@ const { DownloadStore } = require("./store.cjs");
 const { DesktopAccountTransfer } = require("./account-transfer.cjs");
 const { errorCode } = require("./diagnostics.cjs");
 const { subtitleLabel } = require("./subtitle-language.cjs");
+const { queueDraft, stateField, stateKind } = require("./item-state.cjs");
 
 const qualities = ["original", "video-720p", "video-1080p"];
 const seriesCheckInterval = 5 * 60 * 1000;
@@ -303,6 +304,8 @@ class DesktopDownloads {
     this.seriesController = new AbortController();
     this.localStreams = new Set();
     this.nextSeriesCheck = 0;
+    this.nextItemStateRefresh = 0;
+    this.itemStateCursor = 0;
     this.accountTransfer = new DesktopAccountTransfer(this);
   }
 
@@ -419,6 +422,7 @@ class DesktopDownloads {
           }))
         : [],
       lists: profile ? this.store.get("lists:" + profile.scope, null) : null,
+      itemStates: profile ? this.store.get("item-states:" + profile.scope, {}) : {},
       entries: this.store
         .list(profile?.scope)
         .map(({ root, files, assetId, selectionId, verifiedStamp, ...entry }) => ({
@@ -959,6 +963,7 @@ class DesktopDownloads {
       void this.accountTransfer.recover().catch(() => {});
       void this.refreshLists(reconnecting);
       void this.sync();
+      void this.refreshItemStates();
       void this.refreshSeries();
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -1505,6 +1510,10 @@ class DesktopDownloads {
 
   stopActive(abortProbe = true) {
     this.listRequest?.controller.abort();
+    if (this.itemStateRefresh) {
+      this.itemStateRefresh.abort();
+      this.nextItemStateRefresh = 0;
+    }
     this.running?.controller.abort();
     this.preparing?.controller.abort();
     if (abortProbe) this.probeController?.abort();
@@ -1982,6 +1991,98 @@ class DesktopDownloads {
     return result;
   }
 
+  // Refresh only titles changed locally. Keep pending local edits visible until
+  // the server has acknowledged them, and recheck after each request.
+  async refreshItemStates(force = false) {
+    const scope = this.profile?.scope;
+    if (!scope || this.stopped || this.handoverPending || this.offline || !this.authenticated ||
+        this.itemStateRefresh || (!force && Date.now() < this.nextItemStateRefresh)) return;
+    const states = this.store.get("item-states:" + scope, {});
+    const ids = Object.keys(states).filter((id) => Object.keys(states[id]).length);
+    if (!ids.length) return;
+    const start = this.itemStateCursor % ids.length;
+    const selected = Array.from({ length: Math.min(25, ids.length) }, (_, i) => ids[(start + i) % ids.length]);
+    this.itemStateCursor = (start + selected.length) % ids.length;
+    this.nextItemStateRefresh = Date.now() + 120000;
+    const controller = new AbortController();
+    this.itemStateRefresh = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]);
+    const valid = () => !signal.aborted && !this.stopped && !this.handoverPending &&
+      !this.offline && this.authenticated && this.profile?.scope === scope;
+    let index = 0;
+    const worker = async () => {
+      while (valid() && index < selected.length) {
+        const id = selected[index++];
+        try {
+          const item = await this.json("/api/catalog/items/" + encodeURIComponent(id), signal);
+          if (!valid() || item?.id !== id || !item.userState) continue;
+          const latest = this.store.get("item-states:" + scope, {});
+          const pending = this.store.get("sync:" + scope, { pending: [] }).pending;
+          const values = { ...latest[id] };
+          let changed = false;
+          for (const field of Object.keys(states[id])) {
+            if (values[field] !== states[id][field] ||
+                pending.some((op) => op.targetId === id && stateField(op.kind) === field) ||
+                typeof item.userState[field] !== "boolean" || values[field] === item.userState[field]) continue;
+            values[field] = item.userState[field];
+            changed = true;
+          }
+          if (changed) {
+            this.store.set("item-states:" + scope, { ...latest, [id]: values });
+            this.emit();
+          }
+        } catch { /* Retain the last locally verified state while unavailable. */ }
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: 4 }, worker));
+    } finally {
+      if (this.itemStateRefresh === controller) this.itemStateRefresh = null;
+    }
+  }
+
+  setItemState(itemId, patch) {
+    const scope = this.profile?.scope;
+    if (this.stopped || this.handoverPending || this.deletingAll || this.moving || !this.offline || !scope ||
+        this.accountTransfer.stagedScope(scope))
+      throw new Error("Offline account changes are unavailable.");
+    if (typeof itemId !== "string" || !itemId || itemId.length > 200 ||
+        !patch || typeof patch !== "object" || Array.isArray(patch))
+      throw new Error("Invalid account change.");
+    const fields = Object.keys(patch);
+    if (!fields.length || fields.some((field) =>
+      !["played", "favorite", "following"].includes(field) || typeof patch[field] !== "boolean"))
+      throw new Error("Invalid account change.");
+    const entries = this.store.list(scope).filter((entry) => entry.status === "saved");
+    const direct = entries.find((entry) => entry.itemId === itemId);
+    const series = entries.some((entry) => entry.type === "Episode" && entry.parentId === itemId);
+    if ((!direct && !series) || (fields.includes("played") && !direct) ||
+        (fields.includes("following") && !series && direct?.type !== "Movie"))
+      throw new Error("This title cannot be changed offline.");
+
+    const key = "sync:" + scope;
+    const sync = this.store.get(key, null) ?? {
+      deviceId: this.store.installationDeviceId(this.upstream.href), sequence: 0, pending: [],
+    };
+    const states = this.store.get("item-states:" + scope, {});
+    const previous = Object.hasOwn(states, itemId) ? states[itemId] : {};
+    const revisions = this.store.get("item-state-revisions:" + scope, {});
+    const epochs = this.store.get("epochs:" + scope, { historyEpoch: 0, privacyEpoch: 0 });
+    for (const field of fields) {
+      queueDraft(sync.pending, {
+        targetId: itemId, kind: stateKind(field, patch[field]),
+        activityMs: Math.max(0, Date.now() + (this.clockOffset ?? 0)),
+        clockTrusted: this.clockOffset != null,
+        baseRevision: revisions[itemId]?.[field] ?? 0, ...epochs, payload: {},
+      });
+    }
+    this.store.transaction(() => {
+      this.store.set(key, sync);
+      this.store.set("item-states:" + scope, { ...states, [itemId]: { ...previous, ...patch } });
+    });
+    this.emit();
+  }
+
   checkpoint(id, position, duration, complete) {
     if (this.handoverPending) throw new Error("Account handover is pending.");
     const scope = this.profile?.scope;
@@ -2030,11 +2131,7 @@ class DesktopDownloads {
       ...epochs,
       payload,
     };
-    const pending = current.pending.findIndex(
-      (x) => x.targetId === entry.itemId && !x.sequence,
-    );
-    if (pending >= 0) current.pending[pending] = draft;
-    else current.pending.push(draft);
+    queueDraft(current.pending, draft);
     this.store.db.exec("BEGIN");
     try {
       this.store.write(scope, next);
@@ -2132,6 +2229,23 @@ class DesktopDownloads {
       const latest = this.store.get(key, state);
       if (latest.deviceId !== state.deviceId) return;
       latest.pending = latest.pending.filter((x) => !acknowledged.has(x.id));
+      const itemStates = this.store.get("item-states:" + scope, {});
+      const revisions = this.store.get("item-state-revisions:" + scope, {});
+      for (const acknowledgement of [...result.acknowledgements].sort((a, b) => a.sequence - b.sequence)) {
+        const operation = expected.get(acknowledgement.id);
+        const field = stateField(operation.kind);
+        if (field && Object.hasOwn(itemStates, operation.targetId) &&
+            Number.isSafeInteger(acknowledgement.revision?.revision) && acknowledgement.revision.revision >= 0) {
+          revisions[operation.targetId] = { ...revisions[operation.targetId], [field]: acknowledgement.revision.revision };
+        }
+        if (!field || !Object.hasOwn(itemStates, operation.targetId) ||
+            latest.pending.some((pending) => pending.targetId === operation.targetId && stateField(pending.kind) === field))
+          continue;
+        const values = { ...itemStates[operation.targetId] };
+        if (typeof acknowledgement.state?.[field] === "boolean") values[field] = acknowledgement.state[field];
+        else delete values[field];
+        itemStates[operation.targetId] = values;
+      }
       if (newestAcknowledgement) {
         const { sequence, id, continuityProof } = newestAcknowledgement;
         if (typeof continuityProof === "string" && /^[a-f0-9]{64}$/.test(continuityProof))
@@ -2144,6 +2258,8 @@ class DesktopDownloads {
           privacyEpoch: result.privacyEpoch,
         });
         this.store.set(key, latest);
+        this.store.set("item-states:" + scope, itemStates);
+        this.store.set("item-state-revisions:" + scope, revisions);
       });
       if (acknowledged.size && !this.stopped && this.profile?.scope === scope)
         this.emit();

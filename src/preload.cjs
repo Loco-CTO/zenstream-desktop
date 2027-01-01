@@ -69,6 +69,7 @@ contextBridge.exposeInMainWorld("zenstreamDesktop", {
       duration,
       complete,
     ),
+  setItemState: (id, patch) => ipcRenderer.invoke("downloads:setItemState", id, patch),
   settings: (quality) => ipcRenderer.invoke("downloads:settings", quality),
   offline: (enabled) => ipcRenderer.invoke("downloads:offline", enabled),
   expireAuthentication: (accountId) =>
