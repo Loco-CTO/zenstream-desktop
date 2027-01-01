@@ -236,6 +236,10 @@ function installBridge() {
     },
     checkpoint: (id, position, duration, complete) =>
       service?.checkpoint(id, position, duration, complete),
+    setItemState: (id, patch) => {
+      if (switching || !service) throw new Error("Account changes are unavailable.");
+      return service.setItemState(id, patch);
+    },
     settings: (quality) => service?.updateQuality(quality),
     offline: (enabled) => service?.setOffline(enabled),
     expireAuthentication: (accountId) => {
